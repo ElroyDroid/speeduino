@@ -33,4 +33,6 @@ statuses::engine_protect_flags_t checkEngineProtection(const statuses &current, 
  * @param page9 Tune
  * @return statuses::scheduler_cut_t Cut status & fuel/ignition channels that should be cut.
  */
+statuses::scheduler_cut_t applyRotationalIdleCut(statuses::scheduler_cut_t cutState, const statuses &current, const config2 &page2, const config15 &page15, uint8_t switchPin);
+
 statuses::scheduler_cut_t calculateFuelIgnitionChannelCut(const statuses &current, const config2 &page2, const config4 &page4, const config6 &page6, const config9 &page9);

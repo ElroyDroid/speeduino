@@ -1,0 +1,2 @@
+PASS: INI page length, output block length and declared EEPROM ranges checked by script.
+PASS: steady-state, step-up 113%, step-down 80%, settling, reset, limits, extreme steps.

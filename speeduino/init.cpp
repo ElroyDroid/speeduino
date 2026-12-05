@@ -162,7 +162,9 @@ void initialiseAll(void)
 
     //Must come after setPinMapping() as secondary serial can be changed on a per board basis
     if (configPage9.enable_secondarySerial == 1) { secondarySerial.begin(115200); }
-
+  
+    //Set the tacho output default state
+    digitalWrite(pinNumbers.pinTachOut, HIGH);
     //Perform all initialisations
     initialiseIgnitionSchedules(currentStatus, configPage2, configPage4, configPage10, configPage13, pinNumbers);
     initialiseFuelSchedules(currentStatus, configPage2, configPage4, configPage6, configPage10, pinNumbers);
@@ -233,7 +235,7 @@ void initialiseAll(void)
     //Initial values for loop times
     mainLoopCount = 0;
       
-    initialiseFuelPump(currentStatus, configPage2, pinNumbers);
+    initialiseFuelPump(currentStatus, configPage2, pinNumbers.pinFuelPump);
 
     interrupts();
     initialiseCLT();
@@ -257,6 +259,8 @@ void setPinMapping(byte boardID)
 
   //Setup any devices that are using selectable pins
 
+  rotationalIdleInputPin = NOT_A_PIN;
+  if ( (configPage15.rotationalIdlePin != 0) && (configPage15.rotationalIdlePin < BOARD_MAX_IO_PINS) ) { rotationalIdleInputPin = pinTranslate(configPage15.rotationalIdlePin); }
   if ( (configPage6.launchPin != 0) && (configPage6.launchPin < BOARD_MAX_IO_PINS) ) { pinNumbers.pinLaunch = pinTranslate(configPage6.launchPin); }
   if ( (configPage4.ignBypassPin != 0) && (configPage4.ignBypassPin < BOARD_MAX_IO_PINS) ) { pinNumbers.pinIgnBypass = pinTranslate(configPage4.ignBypassPin); }
   if ( (configPage2.tachoPin != 0) && (configPage2.tachoPin < BOARD_MAX_IO_PINS) ) { pinNumbers.pinTachOut = pinTranslate(configPage2.tachoPin); }
@@ -272,10 +276,6 @@ void setPinMapping(byte boardID)
   if ( (configPage10.fuelPressureEnable) && (configPage10.fuelPressurePin < BOARD_MAX_IO_PINS) ) { pinNumbers.pinFuelPressure = pinTranslateAnalog(configPage10.fuelPressurePin); }
   if ( (configPage10.oilPressureEnable) && (configPage10.oilPressurePin < BOARD_MAX_IO_PINS) ) { pinNumbers.pinOilPressure = pinTranslateAnalog(configPage10.oilPressurePin); }
   
-  if ( (configPage10.wmiEmptyPin != 0) && (configPage10.wmiEmptyPin < BOARD_MAX_IO_PINS) ) { pinNumbers.pinWMIEmpty = pinTranslate(configPage10.wmiEmptyPin); }
-  if ( (configPage10.wmiIndicatorPin != 0) && (configPage10.wmiIndicatorPin < BOARD_MAX_IO_PINS) ) { pinNumbers.pinWMIIndicator = pinTranslate(configPage10.wmiIndicatorPin); }
-  if ( (configPage10.wmiEnabledPin != 0) && (configPage10.wmiEnabledPin < BOARD_MAX_IO_PINS) ) { pinNumbers.pinWMIEnabled = pinTranslate(configPage10.wmiEnabledPin); }
-  if ( (configPage10.vvt2Pin != 0) && (configPage10.vvt2Pin < BOARD_MAX_IO_PINS) ) { pinNumbers.pinVVT_2 = pinTranslate(configPage10.vvt2Pin); }
 #ifdef SD_LOGGING
   if ( (configPage13.onboard_log_trigger_Epin != 0) && (configPage13.onboard_log_tr5_Epin_pin < BOARD_MAX_IO_PINS) ) { pinNumbers.pinSDEnable = pinTranslate(configPage13.onboard_log_tr5_Epin_pin); }
 #endif
@@ -345,6 +345,10 @@ void setPinMapping(byte boardID)
   {
     pinMode(pinNumbers.pinVSS, INPUT);
   }
+  if( (configPage15.rotationalIdleMode >= 2) && (rotationalIdleInputPin != NOT_A_PIN) && (!pinIsOutput(rotationalIdleInputPin)) )
+  {
+    pinMode(rotationalIdleInputPin, configPage15.rotationalIdlePullup ? INPUT_PULLUP : INPUT);
+  }
   if( (configPage6.launchEnabled > 0) && (!pinIsOutput(pinNumbers.pinLaunch)) )
   {
     if (configPage6.lnchPullRes == true) { pinMode(pinNumbers.pinLaunch, INPUT_PULLUP); }
@@ -384,20 +388,7 @@ void setPinMapping(byte boardID)
     pinMode(pinNumbers.pinSDEnable, INPUT);
   }
 #endif
-  if(configPage10.wmiEnabled > 0)
-  {
-    pinMode(pinNumbers.pinWMIEnabled, OUTPUT);
-    if(configPage10.wmiIndicatorEnabled > 0)
-    {
-      pinMode(pinNumbers.pinWMIIndicator, OUTPUT);
-      if (configPage10.wmiIndicatorPolarity > 0) { digitalWrite(pinNumbers.pinWMIIndicator, HIGH); }
-    }
-    if( (configPage10.wmiEmptyEnabled > 0) && (!pinIsOutput(pinNumbers.pinWMIEmpty)) )
-    {
-      if (configPage10.wmiEmptyPolarity == 0) { pinMode(pinNumbers.pinWMIEmpty, INPUT_PULLUP); } //Normal setting
-      else { pinMode(pinNumbers.pinWMIEmpty, INPUT); } //inverted setting
-    }
-  } 
+ 
 }
 
 /** Initialise the chosen trigger decoder.

@@ -75,6 +75,7 @@ static volatile unsigned long lastSyncRevolution = 0; // the revolution value of
 TESTABLE_STATIC volatile bool revolutionOne = 0; // For sequential operation, this tracks whether the current revolution is 1 or 2 (not 1)
 
 TESTABLE_STATIC volatile uint16_t secondaryToothCount; //Used for identifying the current secondary (Usually cam) tooth for patterns with multiple secondary teeth
+TESTABLE_STATIC volatile bool secondaryPhaseValid = false; //True only once a multi-tooth cam pattern has positively established 720-degree phase
 
 static uint16_t triggerActualTeeth;
 TESTABLE_STATIC volatile unsigned long triggerFilterTime; // The shortest time (in uS) that pulses will be accepted (Used for debounce filtering)
@@ -324,6 +325,7 @@ static void sharedDecoderReset(void) {
   toothLastToothTime = 0;
   toothSystemCount = 0;
   secondaryToothCount = 0;
+  secondaryPhaseValid = false;
   decoderStatus.syncStatus = SyncStatus::None;
   triggerFilterTime = 0;
   decoderStatus.validTrigger = false;
@@ -546,11 +548,6 @@ static uint8_t getConfigSecTriggerEdge(const config4 &page4)
 {
   return page4.TrigEdgeSec == 0U ? RISING : FALLING;
 }
-static uint8_t getConfigTerTriggerEdge(const config10 &page10)
-{
-  return page10.TrigEdgeThrd == 0U ? RISING : FALLING;
-}
-
 /** @} */
   
 /** A (single) multi-tooth wheel with one of more 'missing' teeth.
@@ -621,10 +618,15 @@ static void triggerPri_missingTooth(void)
                 //if Sequential fuel or ignition is in use, further checks are needed before determining sync
                 if( (configPage4.sparkMode == IGN_MODE_SEQUENTIAL) || (configPage2.injLayout == INJ_SEQUENTIAL) )
                 {
-                  //If either fuel or ignition is sequential, only declare sync if the cam tooth has been seen OR if the missing wheel is on the cam
-                  if( (secondaryToothCount > 0) || (configPage4.TrigSpeed == CAM_SPEED) || (configPage4.trigPatternSec == SEC_TRIGGER_POLL) || (configPage2.strokes == TWO_STROKE) )
+                  //For a 4-1 cam trigger, seeing an arbitrary cam tooth is not enough to establish
+                  //which 360-degree revolution we are on. Keep Partial sync until the distinctive
+                  //long cam gap has been positively detected. Other secondary patterns retain the
+                  //existing behaviour.
+                  const bool secondarySyncReady =
+                      (configPage4.trigPatternSec == SEC_TRIGGER_4_1) ? secondaryPhaseValid : (secondaryToothCount > 0);
+                  if( secondarySyncReady || (configPage4.TrigSpeed == CAM_SPEED) || (configPage4.trigPatternSec == SEC_TRIGGER_POLL) || (configPage2.strokes == TWO_STROKE) )
                   {
-                    decoderStatus.syncStatus = SyncStatus::Full; //the engine is fully synced so clear the Half Sync bit                    
+                    decoderStatus.syncStatus = SyncStatus::Full; //the engine is fully synced so clear the Half Sync bit
                   }
                   else if(decoderStatus.syncStatus!=SyncStatus::Full) { decoderStatus.syncStatus = SyncStatus::Partial; } //If there is primary trigger but no secondary we only have half sync.
                 }
@@ -690,21 +692,41 @@ static void triggerSec_missingTooth(void)
     switch (configPage4.trigPatternSec)
     {
       case SEC_TRIGGER_4_1:
+      {
         targetGap2 = (3 * (toothLastSecToothTime - toothLastMinusOneSecToothTime)) >> 1; //If the time between the current tooth and the last is greater than 1.5x the time between the last tooth and the tooth before that, we make the assertion that we must be at the first tooth after the gap
         toothLastMinusOneSecToothTime = toothLastSecToothTime;
-        if ( (curGap2 >= targetGap2) || (secondaryToothCount > 3) )
+        const bool fourOneLongGapDetected =
+            (toothLastMinusOneSecToothTime > 0) && (curGap2 >= targetGap2);
+        if ( fourOneLongGapDetected || (secondaryToothCount > 3) )
         {
           secondaryToothCount = 1;
           revolutionOne = 1; //Sequential revolution reset
-          triggerSecFilterTime = 0; //This is used to prevent a condition where serious intermittent signals (Eg someone furiously plugging the sensor wire in and out) can leave the filter in an unrecoverable state
+          if (fourOneLongGapDetected)
+          {
+            secondaryPhaseValid = true;
+            //The 4-1 missing gap is approximately twice a normal cam-tooth gap.
+            //25% of the long gap is therefore approximately 50% of a normal gap.
+            //Keep this filter active after sync rather than dropping it to zero.
+            triggerSecFilterTime = curGap2 >> 2;
+          }
+          else
+          {
+            //Recovery path: retain a meaningful secondary filter instead of
+            //temporarily accepting every edge.
+            triggerSecFilterTime = curGap2 >> 1;
+          }
           triggerRecordVVT1Angle();
         }
         else
         {
-          triggerSecFilterTime = curGap2 >> 2; //Set filter at 25% of the current speed. Filter can only be recalc'd for the regular teeth, not the missing one.
+          //For regular 4-1 cam teeth use 50% of the last accepted gap.
+          //This is intentionally more aggressive than the upstream 25% value
+          //to reject the short secondary-trigger chatter seen during 2NZ cranking.
+          triggerSecFilterTime = curGap2 >> 1;
           secondaryToothCount++;
         }
         break;
+      }
 
       case SEC_TRIGGER_POLL:
         //Poll is effectively the same as SEC_TRIGGER_SINGLE, however we do not reset revolutionOne
@@ -750,35 +772,6 @@ static inline void triggerRecordVVT1Angle (void)
 
     currentStatus.vvt1.angle = LOW_PASS_FILTER( (curAngle << 1), configPage4.ANGLEFILTER_VVT, currentStatus.vvt1.angle);
   }
-}
-
-static void triggerThird_missingTooth(void)
-{
-//Record the VVT2 Angle (the only purpose of the third trigger)
-//NB no filtering of this signal with current implementation unlike Cam (VVT1)
-
-  uint32_t curTime3 = micros();
-  curGap3 = curTime3 - toothLastThirdToothTime;
-
-  //Safety check for initial startup
-  if( (toothLastThirdToothTime == 0) )
-  { 
-    curGap3 = 0; 
-    toothLastThirdToothTime = curTime3;
-  }
-
-  if ( curGap3 >= triggerThirdFilterTime )
-  {
-    triggerThirdFilterTime = curGap3 >> 2; //Next third filter is 25% the current gap
-    
-    int16_t curAngle = normalize((int16_t)0, (int16_t)360, currentStatus.decoder.getCrankAngle());
-
-    curAngle -= configPage4.triggerAngle; //Value at TDC
-    if( configPage6.vvtMode == VVT_MODE_CLOSED_LOOP ) { curAngle -= configPage4.vvt2CL0DutyAng; }
-    currentStatus.vvt2.angle = LOW_PASS_FILTER( (curAngle << 1), configPage4.ANGLEFILTER_VVT, currentStatus.vvt2.angle);    
-
-    toothLastThirdToothTime = curTime3;
-  } //Trigger filter
 }
 
 static uint16_t getRPM_missingTooth(void)
@@ -898,7 +891,6 @@ decoder_t __attribute__((optimize("Os"))) triggerSetup_missingTooth(void)
   return decoder_builder_t()
                   .setPrimaryTrigger(triggerPri_missingTooth, getConfigPriTriggerEdge(configPage4))
                   .setSecondaryTrigger(triggerSec_missingTooth, hasSecondary ? getConfigSecTriggerEdge(configPage4) : TRIGGER_EDGE_NONE)
-                  .setTertiaryTrigger(triggerThird_missingTooth, configPage10.vvt2Enabled ? getConfigTerTriggerEdge(configPage10) : TRIGGER_EDGE_NONE)
                   .setGetRPM(getRPM_missingTooth)
                   .setGetCrankAngle(getCrankAngle_missingTooth)
                   .setSetEndTeeth(triggerSetEndTeeth_missingTooth)

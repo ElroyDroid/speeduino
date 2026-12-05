@@ -1,0 +1,43 @@
+[VeAnalyze]
+           ;    tableName,  lambdaTargetTableName, lambdaChannel, egoCorrectionChannel, activeCondition
+#if LAMBDA
+     veAnalyzeMap = veTable1Tbl, lambdaTable1Tbl, lambda, egoCorrection
+     lambdaTargetTables = lambdaTable1Tbl, afrTSCustom
+#else
+     veAnalyzeMap = veTable1Tbl, afrTable1Tbl, afr, egoCorrection
+     lambdaTargetTables = afrTable1Tbl, afrTSCustom
+#endif
+         filter = std_xAxisMin ; Auto build with appropriate axis channels
+         ;filter = minRPMFilter, "Minimum RPM", rpm,           <       , 500,      , true
+         filter = std_xAxisMax ; Auto build with appropriate axis channels
+         filter = std_yAxisMin ; Auto build with appropriate axis channels
+         filter = std_yAxisMax ; Auto build with appropriate axis channels
+         filter = std_DeadLambda ; Auto build
+
+#if CELSIUS
+         filter = minCltFilter, "Minimum CLT", coolant,       <       , 71,       , true
+#else
+         filter = minCltFilter, "Minimum CLT", coolant,       <       , 160,      , true
+#endif
+         filter = accelFilter, "Accel Flag" , engine,         &       , 16,       , false
+         filter = aseFilter,   "ASE Flag"   , engine,         &       , 4,        , false
+         filter = overrunFilter, "Overrun"    , pulseWidth,  =       , 0,        , false
+         filter = std_Custom ; Standard Custom Expression Filter.
+
+
+[WueAnalyze]
+; wueCurveName, afrTempCompensationCurve, lambdaTargetTableName, lambdaChannel, coolantTempChannel, wueChannel, egoCorrectionChannel, activeCondition
+#if LAMBDA
+     wueAnalyzeMap = warmup_analyzer_curve, warmup_afr_curve, lambdaTable1Tbl, lambda, coolant, warmupEnrich, egoCorrection
+     lambdaTargetTables = lambdaTable1Tbl, afrTSCustom
+#else
+     wueAnalyzeMap = warmup_analyzer_curve, warmup_afr_curve, afrTable1Tbl, afr, coolant, warmupEnrich, egoCorrection
+     lambdaTargetTables = afrTable1Tbl, afrTSCustom
+#endif
+     filter = std_DeadLambda ; Auto build
+     filter = accelFilter,   "Accel Flag",           engine,         &,    16,        false
+     filter = aseFilter,     "ASE Flag",             engine,         &,    4,         false
+     filter = overrunFilter, "Overrun",              pulseWidth,     =,    0,         false
+     filter = maxTPS,        "Max TPS",              throttle,       >,    15,        true
+     filter = minRPM,        "Min RPM",              rpm,            <,    300,       true
+     filter = std_Custom ; Standard Custom Expression Filter.

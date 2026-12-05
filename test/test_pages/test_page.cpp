@@ -1,5 +1,6 @@
 #include <unity.h>
 #include "pages.h"
+#include "echo_profile.h"
 #include "../test_utils.h"
 
 static void assert_entity(const entity_t &entity, byte expected)
@@ -177,7 +178,7 @@ static void assert_getPageValue(uint8_t page, uint16_t offset)
     {
         char szMsg[32];
         snprintf(szMsg, _countof(szMsg)-1, "Offset %" PRIu16, offset);
-        TEST_ASSERT_EQUAL_MESSAGE(MARKER, getPageValue(page, offset), szMsg);
+        TEST_ASSERT_EQUAL_MESSAGE(page==warmupPage ? echoMaskPage10(offset, MARKER) : MARKER, getPageValue(page, offset), szMsg);
     }
 }
 
@@ -231,7 +232,7 @@ static uint16_t sumEntitySizes(uint8_t pageNum)
 static void test_sumEntity_matches_pageSize(void)
 {
     // Page sizes as defined in the .ini file
-    constexpr uint16_t ini_page_sizes[] = { 0, 128, 288, 288, 128, 288, 128, 240, 384, 192, 192, 288, 192, 128, 288, 256 };
+    constexpr uint16_t ini_page_sizes[] = { 0, 128, 288, 288, 128, 288, 128, 240, 384, 192, 192, 288, 192, 128, 288, 256, 326 };
 
     for (uint8_t pageNum=MIN_PAGE_NUM; pageNum<MAX_PAGE_NUM; ++pageNum)
     {

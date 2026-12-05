@@ -646,7 +646,7 @@ void legacySerialHandler(byte cmd, Stream &targetPort, SerialStatus &targetStatu
       break;
 
     case 'Q': // send code version
-      targetPort.print(F("speeduino 202504-dev"));
+      targetPort.print(F("speeduino 202504-echo-v31.3-pretest"));
       break;
 
     case 'r': //New format for the optimised OutputChannels
@@ -920,7 +920,7 @@ namespace {
       break;
     
     case EntityType::NoEntity:
-      // No-op
+      for (uint16_t i = 0; i < iter.entity.size; ++i) primarySerial.write((byte)0);
       break;
 
     default:

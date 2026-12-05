@@ -1618,6 +1618,151 @@ static void test_RollingCut_masks_unused(void)
     TEST_ASSERT_EQUAL(SchedulerCutStatus::Rolling, cut.status);
 }
 
+
+static statuses::scheduler_cut_t makeNoCutState(void)
+{
+    return { .ignitionChannelsPending = 0x00, .ignitionChannels = 0xFF, .fuelChannels = 0xFF, .status = SchedulerCutStatus::None };
+}
+
+static void setupRotationalIdle(statuses &current, config2 &page2, config15 &page15)
+{
+    page2.nCylinders = 4;
+    page15.rotationalIdleMode = 1; // CLT
+    page15.rotationalIdleMinCLT = temperatureAddOffset(70);
+    page15.rotationalIdleMaxTPS = 4; // 2%
+    page15.rotationalIdleMaxRPMdiv100 = 14;
+    page15.rotationalIdleCutPercent = 25;
+    page15.rotationalIdleCutFuel = 0;
+    page15.overheatAirPumpEnabled = 0;
+    current.rotationStatus = EngineRotationStatus::Running;
+    current.coolant = 90;
+    current.TPS = 0;
+    current.RPM = 1250; // 150 RPM below 1400 End RPM: first progressive cut step
+    current.maxIgnOutputs = 4;
+    current.injOutputs.primary = 4;
+    current.injOutputs.secondary = 0;
+    current.launchingHard = false;
+    current.flatShiftingHard = false;
+}
+
+static void test_rotational_idle_uses_configured_outputs_and_rotates(void)
+{
+    statuses current = {}; config2 page2 = {}; config15 page15 = {};
+    setupRotationalIdle(current, page2, page15);
+    ignitionCount = 0;
+    auto cut = applyRotationalIdleCut(makeNoCutState(), current, page2, page15, NOT_A_PIN);
+    TEST_ASSERT_EQUAL(SchedulerCutStatus::Rolling, cut.status);
+    TEST_ASSERT_EQUAL_HEX8(0x0E, cut.ignitionChannels);
+    TEST_ASSERT_EQUAL_HEX8(0x0F, cut.fuelChannels);
+    ignitionCount = 1;
+    cut = applyRotationalIdleCut(makeNoCutState(), current, page2, page15, NOT_A_PIN);
+    TEST_ASSERT_EQUAL_HEX8(0x0D, cut.ignitionChannels);
+}
+
+static void test_rotational_idle_governs_above_end_and_respects_existing_protection(void)
+{
+    statuses current = {}; config2 page2 = {}; config15 page15 = {};
+    setupRotationalIdle(current, page2, page15);
+    current.TPS = 10;
+    auto cut = applyRotationalIdleCut(makeNoCutState(), current, page2, page15, NOT_A_PIN);
+    TEST_ASSERT_EQUAL(SchedulerCutStatus::None, cut.status);
+    current.TPS = 0; current.RPM = 1600;
+    cut = applyRotationalIdleCut(makeNoCutState(), current, page2, page15, NOT_A_PIN);
+    TEST_ASSERT_EQUAL(SchedulerCutStatus::Full, cut.status);
+    TEST_ASSERT_EQUAL_HEX8(0x00, cut.ignitionChannels);
+    TEST_ASSERT_EQUAL_HEX8(0x0F, cut.fuelChannels);
+    current.RPM = 950; current.rotationStatus = EngineRotationStatus::Cranking;
+    cut = applyRotationalIdleCut(makeNoCutState(), current, page2, page15, NOT_A_PIN);
+    TEST_ASSERT_EQUAL(SchedulerCutStatus::None, cut.status);
+    current.rotationStatus = EngineRotationStatus::Running;
+    auto protectedCut = makeNoCutState(); protectedCut.status = SchedulerCutStatus::Full; protectedCut.ignitionChannels = 0; protectedCut.fuelChannels = 0;
+    cut = applyRotationalIdleCut(protectedCut, current, page2, page15, NOT_A_PIN);
+    TEST_ASSERT_EQUAL_HEX8(0, cut.ignitionChannels); TEST_ASSERT_EQUAL_HEX8(0, cut.fuelChannels);
+}
+
+static void test_rotational_idle_fuel_cut_and_output_count(void)
+{
+    statuses current = {}; config2 page2 = {}; config15 page15 = {};
+    setupRotationalIdle(current, page2, page15);
+    page15.rotationalIdleCutFuel = 1;
+    current.RPM = 1350; // within final 200 RPM; 2-output setup requests one rolling cut
+    current.maxIgnOutputs = 2; // e.g. wasted spark: rotate physical ignition outputs, not 4 cylinders
+    current.injOutputs.primary = 4;
+    ignitionCount = 0;
+    auto cut = applyRotationalIdleCut(makeNoCutState(), current, page2, page15, NOT_A_PIN);
+    TEST_ASSERT_EQUAL_HEX8(0x02, cut.ignitionChannels);
+    TEST_ASSERT_EQUAL_HEX8(0x0E, cut.fuelChannels);
+}
+
+static void test_rotational_idle_entry_exit_hysteresis(void)
+{
+    statuses current = {}; config2 page2 = {}; config15 page15 = {};
+    setupRotationalIdle(current, page2, page15);
+    page15.rotationalIdleEntryRPM = 1500U;
+    page15.rotationalIdleExitRPM = 1700U;
+
+    // Reset the internal latch with an ineligible condition.
+    current.TPS = 10;
+    (void)applyRotationalIdleCut(makeNoCutState(), current, page2, page15, NOT_A_PIN);
+
+    // Closed-throttle overrun above Entry RPM must not activate RI.
+    current.TPS = 0;
+    current.RPM = 2000;
+    auto cut = applyRotationalIdleCut(makeNoCutState(), current, page2, page15, NOT_A_PIN);
+    TEST_ASSERT_EQUAL(SchedulerCutStatus::None, cut.status);
+
+    // Falling to Entry RPM latches RI on. At 1400 End RPM this is full cut.
+    current.RPM = 1500;
+    cut = applyRotationalIdleCut(makeNoCutState(), current, page2, page15, NOT_A_PIN);
+    TEST_ASSERT_EQUAL(SchedulerCutStatus::Full, cut.status);
+
+    // Hysteresis keeps RI latched between Entry and Exit RPM.
+    current.RPM = 1600;
+    cut = applyRotationalIdleCut(makeNoCutState(), current, page2, page15, NOT_A_PIN);
+    TEST_ASSERT_EQUAL(SchedulerCutStatus::Full, cut.status);
+
+    // At Exit RPM it releases, restoring normal overrun behaviour.
+    current.RPM = 1700;
+    cut = applyRotationalIdleCut(makeNoCutState(), current, page2, page15, NOT_A_PIN);
+    TEST_ASSERT_EQUAL(SchedulerCutStatus::None, cut.status);
+}
+
+static void test_overheat_always_cuts_fuel_and_spark(void)
+{
+    statuses current = {}; config2 page2 = {}; config15 page15 = {};
+    setupRotationalIdle(current, page2, page15);
+    page15.rotationalIdleMode = 0;
+    page15.overheatAirPumpEnabled = 1;
+    page15.overheatAirPumpCLT = temperatureAddOffset(90);
+    page15.overheatAirPumpMaxTPS = 4;
+    page15.overheatAirPumpMinRPMdiv100 = 5;   // progressive cut starts at 500 RPM
+    page15.overheatAirPumpMaxRPMdiv100 = 15;  // full cut at 1500 RPM
+    current.coolant = 100;
+    current.TPS = 0;
+
+    // Between Start and Full-cut RPM the cut progressively rotates and always
+    // removes both fuel and spark from the same scheduler channels.
+    current.RPM = 1250;
+    ignitionCount = 2;
+    auto cut = applyRotationalIdleCut(makeNoCutState(), current, page2, page15, NOT_A_PIN);
+    TEST_ASSERT_EQUAL(SchedulerCutStatus::Rolling, cut.status);
+    TEST_ASSERT_EQUAL_HEX8(0x02, cut.ignitionChannels);
+    TEST_ASSERT_EQUAL_HEX8(0x02, cut.fuelChannels);
+
+    // At/above the protection ceiling all fuel and spark are cut. Critically,
+    // protection does not switch off simply because RPM exceeds the ceiling.
+    current.RPM = 1600;
+    cut = applyRotationalIdleCut(makeNoCutState(), current, page2, page15, NOT_A_PIN);
+    TEST_ASSERT_EQUAL(SchedulerCutStatus::Full, cut.status);
+    TEST_ASSERT_EQUAL_HEX8(0x00, cut.ignitionChannels);
+    TEST_ASSERT_EQUAL_HEX8(0x00, cut.fuelChannels);
+
+    // Below the configured start RPM the overheat mode remains latched but does
+    // not cut cylinders, allowing airflow/IAC to recover RPM into the pump band.
+    current.RPM = 400;
+    cut = applyRotationalIdleCut(makeNoCutState(), current, page2, page15, NOT_A_PIN);
+    TEST_ASSERT_EQUAL(SchedulerCutStatus::None, cut.status);
+}
  void runAllTests(void)
 {
     SET_UNITY_FILENAME() {
@@ -1684,6 +1829,11 @@ static void test_RollingCut_masks_unused(void)
     RUN_TEST_P(test_FullCut_masks_unused);
     RUN_TEST_P(test_NoCut_masks_unused);
     RUN_TEST_P(test_RollingCut_masks_unused);
+    RUN_TEST_P(test_rotational_idle_uses_configured_outputs_and_rotates);
+    RUN_TEST_P(test_rotational_idle_governs_above_end_and_respects_existing_protection);
+    RUN_TEST_P(test_rotational_idle_fuel_cut_and_output_count);
+    RUN_TEST_P(test_rotational_idle_entry_exit_hysteresis);
+    RUN_TEST_P(test_overheat_always_cuts_fuel_and_spark);
     }
 }
 

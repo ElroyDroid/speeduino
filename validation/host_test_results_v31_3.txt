@@ -1,0 +1,5 @@
+PASS: host model interpolation and raw orientation using embedded tune values, endpoints, invalid axes and missing cells, stale snapshot fallback, exhaustive 5 kPa lead/expiry tests.
+PASS: actual map_prediction.cpp body compiled and exercised with mocked ECU interfaces: Off, Monitor, Active, expiry, cut, closing, incompatible fuel film and missing cells.
+PASS: standalone fuel film model and Echo profile host tests.
+PASS: static page sizes, dwell offset, EEPROM allocation, signatures and 159-byte logger layout.
+NOT RUN: full AVR compile, full unit suite, EEPROM hardware tests, TunerStudio transport, engine testing and timing/memory benchmarks.

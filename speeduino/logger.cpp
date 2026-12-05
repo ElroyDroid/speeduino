@@ -1,3 +1,6 @@
+#include "flex_afr.h"
+#include "fuel_film.h"
+#include "map_prediction.h"
 #include "globals.h"
 #include "logger.h"
 #include "decoders.h"
@@ -361,6 +364,26 @@ byte getTSLogEntry(uint16_t byteNum)
     case 137: statusValue = highByte(fuelSchedule8.pw); break;
 #endif
     case 138: statusValue = currentStatus.systemTemp; break;
+    case 139: statusValue = chargeTemperatureRaw; break;
+    case 140: statusValue = chargeBiasLive; break;
+    case 141: statusValue = lowByte(minObservedFreeRam); break;
+    case 142: statusValue = highByte(minObservedFreeRam); break;
+    case 143: statusValue = filmCorrectionLive; break;
+    case 144: statusValue = filmPoolLive; break;
+    case 145: statusValue = filmTauLive; break;
+    case 146: statusValue = lowByte(predictedMapLive); break;
+    case 147: statusValue = highByte(predictedMapLive); break;
+    case 148: statusValue = lowByte(candidateMapLive); break;
+    case 149: statusValue = highByte(candidateMapLive); break;
+    case 150: statusValue = lowByte(effectiveMapLive); break;
+    case 151: statusValue = highByte(effectiveMapLive); break;
+    case 152: statusValue = lowByte((uint16_t)predictionTpsDot); break;
+    case 153: statusValue = highByte((uint16_t)predictionTpsDot); break;
+    case 154: statusValue = predictionState; break;
+    case 155: statusValue = predictionLogEligible; break;
+    case 156: statusValue = lowByte(predictionMeasuredMap); break;
+    case 157: statusValue = highByte(predictionMeasuredMap); break;
+    case 158: statusValue = predictionReason; break;
     default: statusValue = 0; // MISRA check
   }
 
@@ -708,7 +731,7 @@ bool is2ByteEntry(uint8_t key)
   // This array indicates which index values from the log are 2 byte values
   // This array MUST remain in ascending order
   // !!!! WARNING: If any value above 255 is required in this array, changes MUST be made to is2ByteEntry() function !!!!
-  static constexpr byte PROGMEM fsIntIndex[] = {4, 14, 17, 22, 26, 28, 33, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64, 66, 68, 70, 72, 76, 78, 80, 82, 86, 88, 90, 93, 95, 99, 104, 111, 121, 125, 130, 132, 134, 136 };
+  static constexpr byte PROGMEM fsIntIndex[] = {4, 14, 17, 22, 26, 28, 33, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64, 66, 68, 70, 72, 76, 78, 80, 82, 86, 88, 90, 93, 95, 99, 104, 111, 121, 125, 130, 132, 134, 136, 156 };
 
   unsigned int bot = 0U;
   unsigned int mid = _countof(fsIntIndex);

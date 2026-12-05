@@ -1,0 +1,4 @@
+PASS: removed table/control references, 240 retired EEPROM bytes, preserved wire lengths and dwell offset, INI/signatures, page12 CRC fixture.
+PASS: retired flag masks, latched single-VVT PWM low interval and bounds.
+PASS: steady-state, step-up 113%, step-down 80%, settling, reset, limits, extreme steps.
+NOT RUN: full AVR build, Unity integration tests, TunerStudio parser, hardware tests and actual memory benchmark.

@@ -96,9 +96,382 @@ TESTABLE_STATIC void upgradeV26toV27(void) {
   }
 }
 
+// Custom flex-startup / rotational-idle extension. Initialise every newly
+// allocated byte when upgrading an existing v27 tune. This prevents stale
+// EEPROM contents from accidentally enabling a new feature after flashing.
+TESTABLE_STATIC void upgradeV27toV29(void) {
+  if((loadEEPROMVersion() == 27U) || (loadEEPROMVersion() == 28U))
+  {
+    configPage15.unused15_flexBlendEnable = 0;
+    for (uint8_t i = 0; i < _countof(configPage15.flexWueValues); i++)
+    {
+      configPage15.flexWueValues[i] = configPage2.wueValues[i];
+    }
+    for (uint8_t i = 0; i < _countof(configPage15.flexAsePct); i++)
+    {
+      configPage15.flexAsePct[i] = configPage2.asePct[i];
+      configPage15.flexCrankingValues[i] = configPage10.crankingEnrichValues[i];
+      configPage15.flexPrimePulse[i] = configPage2.primePulse[i];
+      configPage15.flexAseCount[i] = configPage2.aseCount[i];
+    }
+
+    for (uint8_t i = 0; i < _countof(configPage15.flexTaeRates); i++)
+    {
+      configPage15.flexTaeRates[i] = configPage4.taeValues[i];
+      configPage15.flexMaeRates[i] = configPage4.maeRates[i];
+    }
+    /* Flex cold-AE curve initialised by initialiseFlexE100StartingValues(). */
+
+    configPage15.rotationalIdleMode = 0;
+    configPage15.rotationalIdlePolarity = 0;
+    configPage15.rotationalIdlePullup = 0;
+    configPage15.overheatAirPumpEnabled = 0;
+    configPage15.rotationalIdleCutFuel = 0;
+    configPage15.rotationalIdlePin = 0;
+    configPage15.rotationalIdleMinCLT = temperatureAddOffset(75);
+    configPage15.rotationalIdleMaxTPS = 2; // 1% TPS (0.5% units)
+    configPage15.rotationalIdleMaxRPMdiv100 = 14;
+    configPage15.rotationalIdleCutPercent = 25;
+    configPage15.overheatAirPumpCLT = temperatureAddOffset(110);
+    configPage15.overheatAirPumpIAC = 50;
+    configPage15.overheatAirPumpCutPercent = 25;
+    configPage15.overheatAirPumpMinRPMdiv100 = 7;
+
+    saveAllPages();
+    saveEEPROMVersion(29);
+  }
+}
+
+
+// Populate the E100 endpoint from the existing E0 calibration with conservative
+// ethanol starting values. These are intentionally only starting points: they
+// preserve the shape of the user's proven petrol curves while adding extra cold
+// start/transient fuel that can then be tuned from logs.
+static inline uint8_t flexScaleU8(uint8_t value, uint16_t numerator, uint16_t denominator)
+{
+  const uint16_t scaled = ((uint16_t)value * numerator + (denominator / 2U)) / denominator;
+  return (uint8_t)((scaled > 255U) ? 255U : scaled);
+}
+
+static inline uint8_t flexScaleAboveBaselineU8(uint8_t value, uint8_t baseline, uint16_t numerator, uint16_t denominator)
+{
+  if (value <= baseline) { return value; }
+  const uint16_t extra = (uint16_t)value - baseline;
+  const uint16_t scaled = (uint16_t)baseline + ((extra * numerator + (denominator / 2U)) / denominator);
+  return (uint8_t)((scaled > 255U) ? 255U : scaled);
+}
+
+static void initialiseFlexE100StartingValues(void)
+{
+  // WUE: scale only enrichment above 100%. More extra fuel when cold, tapering
+  // toward almost no additional difference near normal operating temperature.
+  static const uint8_t wueNum[10] = { 140, 140, 135, 135, 130, 125, 120, 115, 110, 105 };
+  for (uint8_t i = 0; i < _countof(configPage15.flexWueValues); i++)
+  {
+    configPage15.flexWueValues[i] = flexScaleAboveBaselineU8(configPage2.wueValues[i], 100U, wueNum[i], 100U);
+  }
+
+  for (uint8_t i = 0; i < _countof(configPage15.flexAsePct); i++)
+  {
+    // ASE amount: +40% relative to the E0 ASE amount at the E100 endpoint.
+    configPage15.flexAsePct[i] = flexScaleU8(configPage2.asePct[i], 140U, 100U);
+
+    // Cranking table is stored in 5% units, therefore raw 20 == 100% fuel.
+    // Scale only the enrichment above 100%, by 50% at E100.
+    configPage15.flexCrankingValues[i] = flexScaleAboveBaselineU8(configPage10.crankingEnrichValues[i], 20U, 150U, 100U);
+
+    // Prime needs the largest ethanol change when cold. Preserve the E0 curve
+    // shape but taper the extra multiplier toward the warm end.
+    static const uint8_t primeNum[4] = { 200, 175, 150, 125 };
+    configPage15.flexPrimePulse[i] = flexScaleU8(configPage2.primePulse[i], primeNum[i], 100U);
+
+    // Let E100 ASE persist ~25% longer as a conservative starting point.
+    configPage15.flexAseCount[i] = flexScaleU8(configPage2.aseCount[i], 125U, 100U);
+  }
+
+  for (uint8_t i = 0; i < _countof(configPage15.flexTaeRates); i++)
+  {
+    // Complete E100 AE curves: start 35% above the proven E0 curve. Ethanol
+    // blending means E85 receives ~30% more than E0 before cold-AE correction.
+    configPage15.flexTaeRates[i] = flexScaleU8(configPage4.taeValues[i], 135U, 100U);
+    configPage15.flexMaeRates[i] = flexScaleU8(configPage4.maeRates[i], 135U, 100U);
+  }
+
+  // Flex cold-AE correction: a true CLT curve. Conservative starting values
+  // give substantial extra transient fuel when cold and taper to no correction hot.
+  // These are the 100% ethanol endpoint; actual ethanol content blends toward them.
+  configPage15.flexAeColdBins[0] = temperatureAddOffset(-10);
+  configPage15.flexAeColdBins[1] = temperatureAddOffset(10);
+  configPage15.flexAeColdBins[2] = temperatureAddOffset(40);
+  configPage15.flexAeColdBins[3] = temperatureAddOffset(70);
+  configPage15.flexAeColdPct[0] = 200U;
+  configPage15.flexAeColdPct[1] = 185U;
+  configPage15.flexAeColdPct[2] = 145U;
+  configPage15.flexAeColdPct[3] = 100U;
+}
+
+TESTABLE_STATIC void upgradeV29toV30(void)
+{
+  if(loadEEPROMVersion() == 29U)
+  {
+    initialiseFlexE100StartingValues();
+    // Keep the feature opt-in. The values are ready to tune, but flashing the
+    // firmware alone must never change fueling.
+    configPage15.unused15_flexBlendEnable = 0;
+    saveAllPages();
+    saveEEPROMVersion(30);
+  }
+}
+
+TESTABLE_STATIC void upgradeV30toV31(void)
+{
+  if(loadEEPROMVersion() == 30U)
+  {
+    // Independent overheat rotational-idle protection defaults. Protection is
+    // opt-in and does not depend on normal rotational-idle activation.
+    configPage15.overheatAirPumpEnabled = 0;
+    configPage15.overheatAirPumpHysteresis = 5;
+    configPage15.overheatAirPumpMaxTPS = 4; // 2% TPS (0.5% units)
+    configPage15.overheatAirPumpMaxRPMdiv100 = 15; // 1500 RPM
+    saveAllPages();
+    saveEEPROMVersion(31);
+  }
+}
+
+TESTABLE_STATIC void upgradeV31toV32(void)
+{
+  if(loadEEPROMVersion() == 31U)
+  {
+    // Re-populate every Flex endpoint with conservative values derived from
+    // the user's current primary (0% ethanol) calibration. This makes the
+    // tables immediately useful in TunerStudio for ECUs that already ran v8.
+    initialiseFlexE100StartingValues();
+    configPage15.unused15_flexBlendEnable = 0; // remain opt-in after migration
+    saveAllPages();
+    saveEEPROMVersion(32);
+  }
+}
+
+TESTABLE_STATIC void upgradeV32toV33(void)
+{
+  if(loadEEPROMVersion() == 32U)
+  {
+    // Startup/transient Flex blending now follows the existing Speeduino Flex
+    // Fuel enable directly. The old custom enable bit is no longer used.
+    configPage15.unused15_flexBlendEnable = 0;
+    initialiseFlexE100StartingValues();
+
+    // Protection fields moved to make room for the new Flex cold-AE curve.
+    // Reinitialise them conservatively rather than interpreting old bytes.
+    configPage15.overheatAirPumpEnabled = 0;
+    configPage15.overheatAirPumpCLT = temperatureAddOffset(110);
+    configPage15.overheatAirPumpHysteresis = 5;
+    configPage15.overheatAirPumpMaxTPS = 4;
+    configPage15.overheatAirPumpMinRPMdiv100 = 7;
+    configPage15.overheatAirPumpMaxRPMdiv100 = 15;
+    configPage15.overheatAirPumpIAC = 50;
+    configPage15.overheatAirPumpCutPercent = 25;
+    saveAllPages();
+    saveEEPROMVersion(33);
+  }
+}
+
+TESTABLE_STATIC void upgradeV33toV34(void)
+{
+  if(loadEEPROMVersion() == 33U)
+  {
+    // New features are safe/opt-in by default. Normal rotational idle gets a
+    // useful initial PWM duty, but it only applies when rotational idle itself is active.
+    configPage15.rotationalIdleIAC = 50U;
+    configPage15.transientIgnRetardEnabled = 0U;
+    configPage15.transientIgnMinRPMdiv100 = 15U; // 1500 RPM
+    configPage15.transientIgnDecay10ms = 30U;    // 300 ms
+    configPage15.transientIgnRetard[0] = 0U;
+    configPage15.transientIgnRetard[1] = 1U;
+    configPage15.transientIgnRetard[2] = 3U;
+    configPage15.transientIgnRetard[3] = 5U;
+    saveAllPages();
+    saveEEPROMVersion(34);
+  }
+}
+
+TESTABLE_STATIC void upgradeV34toV35(void)
+{
+  if(loadEEPROMVersion() == 34U)
+  {
+    // v19 gives transient ignition retard its own 8-point TPSdot calibration.
+    // Preserve enable/min-RPM/decay, but initialise the new curve conservatively.
+    const uint8_t bins[8] = {0U, 5U, 10U, 20U, 30U, 50U, 80U, 120U};
+    const uint8_t retard[8] = {0U, 0U, 1U, 2U, 3U, 4U, 5U, 5U};
+    for (uint8_t i = 0U; i < 8U; i++)
+    {
+      configPage15.transientIgnTpsBins[i] = bins[i];
+      configPage15.transientIgnRetard[i] = retard[i];
+    }
+    saveAllPages();
+    saveEEPROMVersion(35);
+  }
+}
+
+TESTABLE_STATIC void upgradeV35toV36(void)
+{
+  if(loadEEPROMVersion() == 35U)
+  {
+    // v21 presents transient ignition retard as a simple 4-point TPSdot curve.
+    // Storage remains 8 bytes per array for EEPROM compatibility; only the first
+    // four elements are used by the firmware/table editor.
+    const uint8_t bins[4] = {0U, 20U, 50U, 100U};       // 0, 200, 500, 1000 %/s
+    const uint8_t retard[4] = {0U, 2U, 4U, 5U};         // degrees
+    for (uint8_t i = 0U; i < 4U; i++)
+    {
+      configPage15.transientIgnTpsBins[i] = bins[i];
+      configPage15.transientIgnRetard[i] = retard[i];
+    }
+    for (uint8_t i = 4U; i < 8U; i++)
+    {
+      configPage15.transientIgnTpsBins[i] = 0U;
+      configPage15.transientIgnRetard[i] = 0U;
+    }
+    saveAllPages();
+    saveEEPROMVersion(36);
+  }
+}
+
+TESTABLE_STATIC void upgradeV36toV37(void)
+{
+  if(loadEEPROMVersion() == 36U)
+  {
+    // v30.1 makes the normal rotational-idle progressive cut band tunable in raw RPM.
+    // Preserve v30.0 behaviour on upgrade by starting at the same 200 RPM band.
+    configPage15.rotationalIdleControlBandRPM = 200U;
+    saveAllPages();
+    saveEEPROMVersion(37);
+  }
+}
+
+TESTABLE_STATIC void upgradeV37toV38(void)
+{
+  if(loadEEPROMVersion() == 37U)
+  {
+    // v30.3 adds RPM entry/exit hysteresis so normal RI does not activate during
+    // higher-RPM closed-throttle deceleration. Raw RPM values, no scaling.
+    configPage15.rotationalIdleEntryRPM = 1500U;
+    configPage15.rotationalIdleExitRPM = 1700U;
+    saveAllPages();
+    saveEEPROMVersion(38);
+  }
+}
+
+static void initialiseInjectorPressureCompDefaults(void)
+{
+  // Disabled by default so upgrading preserves existing fueling until explicitly enabled.
+  configPage15.injPressureFlowEnable = 0U;
+  configPage15.injPressureDeadTimeEnable = 0U;
+  // Bosch 0280158117 default: nominal 550 cc/min at 3.0 bar differential pressure.
+  // Flow is stored in 25 cc/min units in the six otherwise-unused bits at byte 206.
+  configPage15.injRatedFlowDiv25 = 22U; // 22 * 25 = 550 cc/min
+  configPage15.injPressureRefDbar = 30U;
+  const uint8_t pressureBins[6] = {25U, 30U, 35U, 40U, 50U, 60U};
+  const uint8_t voltageBins[6] = {100U, 110U, 120U, 130U, 140U, 160U};
+  // Bosch 0280158117 published dead-time data, rounded to 0.01 ms.
+  const uint8_t deadTime[36] = {
+    118U, 99U, 83U, 69U, 64U, 46U,
+    128U,109U, 88U, 73U, 65U, 49U,
+    134U,112U, 94U, 75U, 69U, 54U,
+    141U,116U, 97U, 84U, 70U, 55U,
+    160U,130U,111U, 93U, 81U, 65U,
+    182U,147U,123U,104U, 87U, 70U
+  };
+  for (uint8_t i = 0U; i < 6U; i++) {
+    configPage15.injDeadTimePressureBins[i] = pressureBins[i];
+    configPage15.injDeadTimeVoltageBins[i] = voltageBins[i];
+  }
+  for (uint8_t i = 0U; i < 36U; i++) { configPage15.injDeadTimeTable[i] = deadTime[i]; }
+}
+
+TESTABLE_STATIC void upgradeV38toV39(void)
+{
+  if(loadEEPROMVersion() == 38U)
+  {
+    initialiseInjectorPressureCompDefaults();
+    saveAllPages();
+    saveEEPROMVersion(39);
+  }
+}
+
+TESTABLE_STATIC void upgradeV39toV40(void)
+{
+  if(loadEEPROMVersion() == 39U)
+  {
+    // Bytes 206 bits 2-7 were unused in v39. Populate only the new informational
+    // injector-flow field and preserve the user's existing pressure reference,
+    // enable flags and dead-time table.
+    configPage15.injRatedFlowDiv25 = 22U; // 550 cc/min default for Bosch 0280158117
+    saveAllPages();
+    saveEEPROMVersion(40);
+  }
+}
+
+TESTABLE_STATIC void upgradeV40toV41(void)
+{
+  if(loadEEPROMVersion() == 40U)
+  {
+    // v40 packed rated flow into byte 206 bits 2-7 and stored reference pressure
+    // in byte 207. v41 swaps those roles so injector flow can be edited as a
+    // normal numeric scalar while keeping the same two EEPROM bytes.
+    const uint8_t oldRatedFlowDiv25 = (uint8_t)((*((uint8_t *)&configPage15 + 206U) >> 2U) & 0x3FU);
+    const uint8_t oldPressureRefDbar = *((uint8_t *)&configPage15 + 207U);
+    configPage15.injPressureRefDbar = (oldPressureRefDbar > 63U) ? 63U : oldPressureRefDbar;
+    configPage15.injRatedFlowDiv25 = (oldRatedFlowDiv25 == 0U) ? 22U : oldRatedFlowDiv25;
+    saveAllPages();
+    saveEEPROMVersion(41);
+  }
+}
+
+
+TESTABLE_STATIC void upgradeV41toV42(void)
+{
+  if(loadEEPROMVersion() == 41U)
+  {
+    // v30.5 uses two formerly-unused bits in page 15 byte 181. Explicitly
+    // initialise them off so an existing v30.4 tune retains legacy behaviour
+    // until the user enables the new dashpot options.
+    configPage15.idleDashpotHoldAboveStart = 0U;
+    configPage15.idleDashpotAcCatch = 0U;
+    saveAllPages();
+    saveEEPROMVersion(42);
+  }
+}
+
+TESTABLE_STATIC void upgradeV42toV43(void)
+{
+  if(loadEEPROMVersion() == 42U)
+  {
+    // v30.6 uses the remaining six bits in page 15 byte 194 for the optional
+    // smooth stall-saver handover. Keep it disabled on upgrade, but preload
+    // useful 250 ms hold / 1000 ms decay presets for when the user enables it.
+    configPage15.idleStallSaverSmoothRelease = 0U;
+    configPage15.idleStallSaverHoldPreset = 1U;
+    configPage15.idleStallSaverDecayPreset = 3U;
+    saveAllPages();
+    saveEEPROMVersion(43);
+  }
+}
+
+TESTABLE_STATIC void upgradeV43toV44(void)
+{
+  if(loadEEPROMVersion() == 43U)
+  {
+    // Keep A/C idle floor off after upgrading; opt-in through TunerStudio.
+    configPage15.idleAcDutyFloor = 0U;
+    saveAllPages();
+    saveEEPROMVersion(44);
+  }
+}
+
 void doUpdates(void)
 {
-  #define CURRENT_DATA_VERSION    27
+  #define CURRENT_DATA_VERSION    44
   //Only the latest update for small flash devices must be retained
    #ifndef SMALL_FLASH_MODE
 
@@ -636,13 +1009,11 @@ void doUpdates(void)
     {
       //NOTE: The VVT tables all had 1.0 as the multiply value rather than 2.0 used in all other tables. For this reason they only need to be multiplied by 2 when updating
       multiplyAxis(vvtTable.axisY, 2);
-      multiplyAxis(vvt2Table.axisY, 2);
     }
     else
     {
       //NOTE: The VVT tables all had 1.0 as the multiply value rather than 2.0 used in all other tables. For this reason they need to be divided by 2 when updating
       divideAxis(vvtTable.axisY, 2);
-      divideAxis(vvt2Table.axisY, 2);
     }
 
 
@@ -850,6 +1221,22 @@ void doUpdates(void)
   }
   upgradeV25toV26();
   upgradeV26toV27();
+  upgradeV27toV29();
+  upgradeV29toV30();
+  upgradeV30toV31();
+  upgradeV31toV32();
+  upgradeV32toV33();
+  upgradeV33toV34();
+  upgradeV34toV35();
+  upgradeV35toV36();
+  upgradeV36toV37();
+  upgradeV37toV38();
+  upgradeV38toV39();
+  upgradeV39toV40();
+  upgradeV40toV41();
+  upgradeV41toV42();
+  upgradeV42toV43();
+  upgradeV43toV44();
   //Move this #endif to only do latest updates to safe ROM space on small devices.
   #endif
 
@@ -869,6 +1256,63 @@ void doUpdates(void)
     configPage13.outputPin[7] = 0;
 
     configPage4.FILTER_FLEX = FILTER_FLEX_DEFAULT;
+
+    // Safe defaults for normal rotational idle and independent overheat protection.
+    configPage15.rotationalIdleMode = 0;
+    configPage15.rotationalIdlePolarity = 0;
+    configPage15.rotationalIdlePullup = 0;
+    configPage15.rotationalIdleCutFuel = 0;
+    configPage15.rotationalIdlePin = 0;
+    configPage15.rotationalIdleMinCLT = temperatureAddOffset(75);
+    configPage15.rotationalIdleMaxTPS = 2; // 1% TPS
+    configPage15.rotationalIdleMaxRPMdiv100 = 14;
+    configPage15.rotationalIdleCutPercent = 25;
+
+    configPage15.overheatAirPumpEnabled = 0;
+    configPage15.overheatAirPumpCLT = temperatureAddOffset(110);
+    configPage15.overheatAirPumpHysteresis = 5;
+    configPage15.overheatAirPumpMaxTPS = 4; // 2% TPS
+    configPage15.overheatAirPumpMinRPMdiv100 = 7;
+    configPage15.overheatAirPumpMaxRPMdiv100 = 15;
+    configPage15.overheatAirPumpIAC = 50;
+    configPage15.overheatAirPumpCutPercent = 25;
+
+    configPage15.rotationalIdleIAC = 50U;
+    configPage15.transientIgnRetardEnabled = 0U;
+    configPage15.transientIgnMinRPMdiv100 = 15U;
+    configPage15.transientIgnDecay10ms = 30U;
+    {
+      const uint8_t bins[8] = {0U, 20U, 50U, 100U, 0U, 0U, 0U, 0U};
+      const uint8_t retard[8] = {0U, 2U, 4U, 5U, 0U, 0U, 0U, 0U};
+      for (uint8_t i = 0U; i < 8U; i++)
+      {
+        configPage15.transientIgnTpsBins[i] = bins[i];
+        configPage15.transientIgnRetard[i] = retard[i];
+      }
+    }
+
+    // Safe defaults for the custom E100 endpoint tables: initially identical
+    // to E0, so enabling flex blending cannot change fueling until tuned.
+    configPage15.unused15_flexBlendEnable = 0;
+    for (uint8_t i = 0; i < _countof(configPage15.flexWueValues); i++) { configPage15.flexWueValues[i] = configPage2.wueValues[i]; }
+    for (uint8_t i = 0; i < _countof(configPage15.flexAsePct); i++)
+    {
+      configPage15.flexAsePct[i] = configPage2.asePct[i];
+      configPage15.flexAseCount[i] = configPage2.aseCount[i];
+      configPage15.flexCrankingValues[i] = configPage10.crankingEnrichValues[i];
+      configPage15.flexPrimePulse[i] = configPage2.primePulse[i];
+      configPage15.flexTaeRates[i] = configPage4.taeValues[i];
+      configPage15.flexMaeRates[i] = configPage4.maeRates[i];
+    }
+    /* Flex cold-AE curve initialised by initialiseFlexE100StartingValues(). */
+
+    // Replace the neutral copies above with conservative E100 starting values.
+    initialiseFlexE100StartingValues();
+    configPage15.unused15_flexBlendEnable = 0;
+    configPage15.rotationalIdleControlBandRPM = 200U; // 200 RPM
+    configPage15.rotationalIdleEntryRPM = 1500U;
+    configPage15.rotationalIdleExitRPM = 1700U;
+    initialiseInjectorPressureCompDefaults();
 
     saveEEPROMVersion(CURRENT_DATA_VERSION);
   }

@@ -1,0 +1,17 @@
+# Echo v31.2 MAP prediction — PRETEST, not flash-ready
+
+Based on v31.1. MAP prediction defaults **Off** with every table cell zero (uncalibrated). No continuous ECU learning and no LTFT. Uses retired WMI/VVT2 storage, leaving all previously active settings and page sizes unchanged. 84 bytes payload, plus 4 bytes CRC/marker: EEPROM 2387–2466 and 2469–2476; SRAM 84 bytes plus runtime state. CRC failure defaults to Off. Existing v31.1 page 16 is unchanged. Do not use an older INI with this build. No tune migration required for the previously active data; back up the tune first.
+
+Fuel > MAP Prediction: Off, Monitor, Active. Default 100 %/s positive TPS trigger, 100 ms window, 15 kPa cap. Start in Monitor; use Active only after AVR build, bench tests, verified axes/table orientation and comparison with legacy operation. At first use Active only under controlled warm low-load tests (try 5 kPa cap). The table is 8x8 RPM 800,1200,1800,2500,3500,4500,5500,7000 and TPS 0,2,5,10,20,35,60,100. Values are percent of barometric pressure; 0 = unknown. No prediction outside axes or where any corner is unknown. Opening throttle triggers a time-limited, decaying increase over measured MAP, limited to the configured cap. Cancels on closing or invalid operating state. Only active for compatible MAP fuel algorithms and fuel film, full sync, running, measured MAP near or below baro; no boosted prediction. VE1/VE2, fuel MAP multiplier and fuel target lookup use effective load; actual MAP remains unchanged for spark, VVT, pressure correction, boost and protections. EGO logic itself unchanged: constrain/disable it for controlled transient calibration. Recalibrate for turbo installation and changed hardware. No MAP sensor failure fallback.
+
+## Offline calibration
+Log Time, RPM, MAP, TPS, Baro Pressure, CLT, DFCO and, when available, VVT1 Angle, IAC value, Engine, Prediction TPS Rate, MAP Calibration Eligible, MAP Prediction State. New channels are appended to the 156-byte serial log. Off mode still logs eligibility and TPS rate. Fully warm stable operation, controlled dyno/load points, no DFCO or prediction; use representative VVT and idle settings. Collect at least several independent stable samples per cell. Use text MSL/CSV; export binary MLG as text. Python 3, standard library only:
+
+```
+python tools/learn_map.py first.msl second.msl --out echo_map
+```
+
+Produces `echo_map_paste.tsv` (8x8, high TPS row first, RPM increasing) and `echo_map_coverage.csv` (counts, medians, spreads). Verify axes in TunerStudio before paste. Missing or inconsistent cells remain 0, intentionally preventing predictions there. Do not overwrite already verified cells with zero when merging logs; process all logs together. Review every cell and use Monitor to compare predicted vs measured pressure. No ECU write or self-learning occurs. Calibration script uses default axes; do not change axes unless adapting the script. VVT can make the same RPM/TPS yield different MAP; inspect coverage and actual vs expected. At high load use a dyno rather than holding WOT on a public road.
+
+## Validation limits
+Host mathematical tests and static page/wire layout checks only. Complete AVR build, SRAM/flash report, timing benchmark, CRC behavior on physical EEPROM, full existing test suite, TunerStudio display, and engine tests are not verified. No compiled HEX. Do not flash without these checks. New code and calibration are experimental, not a reproduction of Haltech firmware.

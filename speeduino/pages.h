@@ -25,7 +25,8 @@ constexpr uint8_t progOutsPage  = 13;
 constexpr uint8_t ignMap2Page   = 14;
 constexpr uint8_t boostvvtPage2 = 15;
 constexpr uint8_t MIN_PAGE_NUM  = veSetPage;
-constexpr uint8_t MAX_PAGE_NUM  = (boostvvtPage2+1U);
+constexpr uint8_t flexAfrMapPage = 16;
+constexpr uint8_t MAX_PAGE_NUM  = (flexAfrMapPage+1U);
 
 /** @name Calibration page numbers */
 ///@{

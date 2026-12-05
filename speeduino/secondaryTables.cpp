@@ -1,4 +1,5 @@
 #include "secondaryTables.h"
+#include "map_prediction.h"
 #include "corrections.h"
 #include "load_source.h"
 #include "maths.h"
@@ -14,7 +15,7 @@
  */
 static inline uint8_t lookupVE2(const config10 &page10, const table3d16RpmLoad &veLookupTable, const statuses &current)
 {
-  return get3DTableValue(&veLookupTable, getLoad(page10.fuel2Algorithm, current), current.RPM); //Perform lookup into fuel map for RPM vs MAP value
+  return get3DTableValue(&veLookupTable, (page10.fuel2Algorithm==LOAD_SOURCE_MAP ? predictionFuelMap(current) : getLoad(page10.fuel2Algorithm, current)), current.RPM); //Perform lookup into fuel map for RPM vs MAP value
 }
 
 // Both tune fields use the same selector encoding. Keep that assumption checked
@@ -43,6 +44,43 @@ static inline bool fuelModeInputSwitchActive(const config10 &page10) {
       && (digitalRead(pinNumbers.pinFuel2Input) == page10.fuel2InputPolarity);
 }
 
+/** Calculate the Table 2 contribution for Flex Blend mode.
+ * fuel2SwitchValue / spark2SwitchValue is reused as the ethanol percentage
+ * at which Table 2 reaches 100%. This adds no EEPROM fields and leaves VVT
+ * storage/layout untouched. A value of 70 means E35 = 50% blend and E70+ =
+ * 100% Table 2.
+ */
+static inline uint8_t flexTableBlendPercent(uint8_t ethanolPct, uint8_t startTable2At, uint16_t fullTable2At)
+{
+  const uint16_t startAt = (std::min)((uint16_t)startTable2At, (uint16_t)99U);
+  const uint16_t fullAtRaw = clamp(fullTable2At, (uint16_t)1U, (uint16_t)100U);
+  const uint16_t fullAt = (fullAtRaw > startAt) ? fullAtRaw : (uint16_t)(startAt + 1U);
+  const uint16_t ethanol = (std::min)((uint16_t)ethanolPct, (uint16_t)100U);
+
+  if (ethanol <= startAt) { return 0U; }
+  if (ethanol >= fullAt) { return 100U; }
+
+  const uint16_t range = fullAt - startAt;
+  const uint16_t aboveStart = ethanol - startAt;
+  return (uint8_t)(((aboveStart * 100U) + (range / 2U)) / range);
+}
+
+static inline uint8_t blendU8(uint8_t table1, uint8_t table2, uint8_t table2Pct)
+{
+  const uint16_t table1Pct = (uint16_t)(100U - table2Pct);
+  const uint32_t weighted = ((uint32_t)table1 * table1Pct) + ((uint32_t)table2 * table2Pct);
+  return (uint8_t)((weighted + 50U) / 100U);
+}
+
+static inline int8_t blendAdvance(int8_t table1, int8_t table2, uint8_t table2Pct)
+{
+  const int16_t table1Pct = (int16_t)(100U - table2Pct);
+  const int32_t weighted = ((int32_t)table1 * table1Pct) + ((int32_t)table2 * (int16_t)table2Pct);
+  // Round symmetrically for negative timing values.
+  const int32_t rounded = (weighted >= 0) ? (weighted + 50L) : (weighted - 50L);
+  return (int8_t)clamp((int16_t)(rounded / 100L), (int16_t)INT8_MIN, (int16_t)INT8_MAX);
+}
+
 void calculateSecondaryFuel(const config10 &page10, const table3d16RpmLoad &veLookupTable, statuses &current)
 {
   //If the secondary fuel table is in use, also get the VE value from there
@@ -61,6 +99,13 @@ void calculateSecondaryFuel(const config10 &page10, const table3d16RpmLoad &veLo
     //Fuel tables are added together, but a check is made to make sure this won't overflow the 8-bit VE value
     uint16_t combinedVE = (uint16_t)current.VE1 + (uint16_t)current.VE2;
     current.VE = (uint8_t)(std::min)((uint16_t)UINT8_MAX, combinedVE);
+  }
+  else if((page10.fuel2Mode == FUEL2_MODE_FLEX_BLEND) && (configPage2.flexEnabled == 1U))
+  {
+    current.VE2 = lookupVE2(page10, veLookupTable, current);
+    const uint8_t blendPct = flexTableBlendPercent(current.ethanolPct, configPage15.fuel2FlexBlendStart, page10.fuel2SwitchValue);
+    current.secondFuelTableActive = (blendPct > 0U);
+    current.VE = blendU8(current.VE1, current.VE2, blendPct);
   }
   else if(fuelModeCondSwitchActive(page10, current) || fuelModeInputSwitchActive(page10))
   {
@@ -110,7 +155,18 @@ void calculateSecondarySpark(const config2 &page2, const config10 &page10, const
   current.secondSparkTableActive = false; //Clear the bit indicating that the 2nd spark table is in use. 
   current.advance2 = 0;
 
-  if (!isFixedTimingOn(page2, current))
+  if ((page10.spark2Mode == SPARK2_MODE_FLEX_BLEND) && (page2.flexEnabled == 1U))
+  {
+    // advance1 is deliberately the raw Table 1 value in Flex Blend mode.
+    // Blend raw Table 1 and Table 2 first, then run correctionsIgn() once.
+    const int8_t rawAdvance2 = constrainAdvance(lookupSpark2(page10, sparkLookupTable, current));
+    const uint8_t blendPct = flexTableBlendPercent(current.ethanolPct, configPage15.spark2FlexBlendStart, page10.spark2SwitchValue);
+    current.advance2 = rawAdvance2;
+    current.secondSparkTableActive = (blendPct > 0U);
+    const int8_t blendedBaseAdvance = blendAdvance(current.advance1, rawAdvance2, blendPct);
+    current.advance = correctionsIgn(blendedBaseAdvance);
+  }
+  else if (!isFixedTimingOn(page2, current))
   {
     if(page10.spark2Mode == SPARK2_MODE_MULTIPLY)
     {

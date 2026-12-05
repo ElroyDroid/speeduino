@@ -13,6 +13,7 @@
 #include "../../../scheduledIO_inj.h"
 #include "../../../scheduler_fuel_controller.h"
 #include "../../../scheduler_ignition_controller.h"
+#include "../fuelPump/fuelPumpController.h"
 
 // None of the code in this file is performance critical, so optimize for size.
 #pragma GCC optimize("Os")
@@ -81,7 +82,8 @@ TESTABLE_STATIC byte HWTest_IGN_Pulsed; /**< Each bit in this variable represent
 static bool commandRequiresStoppedEngine(uint16_t command)
 {
   return ((command >= TS_CMD_INJ1_ON) && (command <= TS_CMD_IGN8_PULSED)) 
-      || ((command == TS_CMD_TEST_ENBL) || (command == TS_CMD_TEST_DSBL));
+      || ((command == TS_CMD_TEST_ENBL) || (command == TS_CMD_TEST_DSBL))
+      || (command == TS_CMD_FUEL_PUMP_REPRIME);
 }
 
 static void injectorOn(const statuses &current, uint8_t injector)
@@ -197,6 +199,12 @@ bool handleTsCommand(uint16_t command, statuses &current, config2 &page2)
   
   switch (command)
   {
+    case TS_CMD_FUEL_PUMP_REPRIME:
+      // Existing pump controller handles timed shutoff; this does not prime injectors.
+      // Rejected by commandRequiresStoppedEngine() when RPM is nonzero.
+      startPumpPriming(current, page2);
+      break;
+
     case TS_CMD_TEST_DSBL: // cmd is stop
       current.isTestModeActive = false;
       stopAllCoilsCharging();

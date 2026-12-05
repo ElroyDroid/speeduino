@@ -142,108 +142,6 @@ static void test_correctionFlexTiming(void) {
     RUN_TEST_P(test_correctionFlexTiming_table_lookup);
 }
 
-extern int8_t correctionWMITiming(int8_t advance);
-extern table2D_u8_u8_6 wmiAdvTable; //6 bin wmi correction table for timing advance (2D)
-
-static void setup_WMIAdv(void) {
-    initialiseCorrections();
-
-    configPage10.wmiEnabled= 1;
-    configPage10.wmiAdvEnabled = 1;
-    currentStatus.wmiTankEmpty = false;
-    configPage10.wmiTPS = 50;
-    currentStatus.TPS = configPage10.wmiTPS + 1;
-    configPage10.wmiRPM = 30;
-    currentStatus.setRpm( RPM_COARSE.toUser(configPage10.wmiRPM + 1U));
-    configPage10.wmiMAP = 35;
-    currentStatus.MAP = MAP.toUser(configPage10.wmiMAP+1L);
-    configPage10.wmiIAT = 155;
-    currentStatus.IAT = temperatureRemoveOffset(configPage10.wmiIAT) + 1;
-
-    TEST_DATA_P uint8_t bins[] = { 30, 40, 50, 60, 70, 80 };
-    TEST_DATA_P uint8_t values[] = { 30, 25, 20, 15, 10, 5 };
-    populate_2dtable_P(&wmiAdvTable, values, bins);
-}
-
-static void test_correctionWMITiming_table_lookup(void) {
-    setup_WMIAdv();
-
-    currentStatus.MAP = (55*2U)+1U;
-    TEST_ASSERT_EQUAL(IGNITION_ADVANCE_LARGE.toUser(8 + 18), correctionWMITiming(8));
-
-    currentStatus.MAP = (35*2U)+1U;
-    TEST_ASSERT_EQUAL(IGNITION_ADVANCE_LARGE.toUser(-4 + 28), correctionWMITiming(-4));
-}
-
-static void test_correctionWMITiming_wmidisabled_inactive(void) {
-    setup_WMIAdv();
-    configPage10.wmiEnabled= 0;
-
-    TEST_ASSERT_EQUAL(8, correctionWMITiming(8));
-    TEST_ASSERT_EQUAL(-3, correctionWMITiming(-3));
-}
-
-
-static void test_correctionWMITiming_wmiadvdisabled_inactive(void) {
-    setup_WMIAdv();
-    configPage10.wmiAdvEnabled = 0;
-
-    TEST_ASSERT_EQUAL(8, correctionWMITiming(8));
-    TEST_ASSERT_EQUAL(-3, correctionWMITiming(-3));
-}
-
-static void test_correctionWMITiming_empty_inactive(void) {
-    setup_WMIAdv();
-    currentStatus.wmiTankEmpty = true;
-
-    TEST_ASSERT_EQUAL(8, correctionWMITiming(8));
-    TEST_ASSERT_EQUAL(-3, correctionWMITiming(-3));
-}
-
-static void test_correctionWMITiming_tpslow_inactive(void) {
-    setup_WMIAdv();
-    currentStatus.TPS = configPage10.wmiTPS - 1;
-
-    TEST_ASSERT_EQUAL(8, correctionWMITiming(8));
-    TEST_ASSERT_EQUAL(-3, correctionWMITiming(-3));
-}
-
-static void test_correctionWMITiming_rpmlow_inactive(void) {
-    setup_WMIAdv();
-    currentStatus.setRpm( configPage10.wmiRPM - 1U);
-
-    TEST_ASSERT_EQUAL(8, correctionWMITiming(8));
-    TEST_ASSERT_EQUAL(-3, correctionWMITiming(-3));
-}
-   
-static void test_correctionWMITiming_maplow_inactive(void) {
-    setup_WMIAdv();
-    currentStatus.MAP = (configPage10.wmiMAP*2)-1;
-
-    TEST_ASSERT_EQUAL(8, correctionWMITiming(8));
-    TEST_ASSERT_EQUAL(-3, correctionWMITiming(-3));
-}
-    
-static void test_correctionWMITiming_iatlow_inactive(void) {
-    setup_WMIAdv();
-    currentStatus.IAT = temperatureRemoveOffset(configPage10.wmiIAT) - 1;
-
-    TEST_ASSERT_EQUAL(8, correctionWMITiming(8));
-    TEST_ASSERT_EQUAL(-3, correctionWMITiming(-3));
-}   
-
-static void test_correctionWMITiming(void) {
-    RUN_TEST_P(test_correctionWMITiming_table_lookup);
-    RUN_TEST_P(test_correctionWMITiming_tpslow_inactive);
-    RUN_TEST_P(test_correctionWMITiming_wmidisabled_inactive);
-    RUN_TEST_P(test_correctionWMITiming_wmiadvdisabled_inactive);
-    RUN_TEST_P(test_correctionWMITiming_empty_inactive);
-    RUN_TEST_P(test_correctionWMITiming_tpslow_inactive);
-    RUN_TEST_P(test_correctionWMITiming_rpmlow_inactive);
-    RUN_TEST_P(test_correctionWMITiming_maplow_inactive);
-    RUN_TEST_P(test_correctionWMITiming_iatlow_inactive);
-}
-
 extern int8_t correctionIATretard(int8_t advance);
 extern table2D_u8_u8_6 IATRetardTable; ///< 6 bin ignition adjustment based on inlet air temperature  (2D)
 
@@ -1070,7 +968,6 @@ void testIgnCorrections(void) {
         test_correctionCLTadvance();
         test_correctionCrankingFixedTiming();
         test_correctionFlexTiming();
-        test_correctionWMITiming();
         test_correctionIATretard();
         test_correctionIdleAdvance();
         test_correctionSoftRevLimit();

@@ -1,5 +1,8 @@
 #include <tuple>
 #include "pages.h"
+#include "echo_profile.h"
+#include "flex_afr.h"
+#include "map_prediction.h"
 #include "globals.h"
 #include "preprocessor.h"
 #include "table3d_visitor.h"
@@ -300,7 +303,7 @@ static page_map_t getPageMap(uint8_t pageNumber)
   static constexpr entity_t boostVvtPageMap[] PROGMEM = {
     makeEntity(&boostTable), 
     makeEntity(&vvtTable), 
-    makeEntity(&stagingTable),
+    makeEntity(getTableSize<table3d8RpmLoad>()),
   };
   static constexpr entity_t sequentialPageMap[] PROGMEM = {
     makeEntity(&trimTables[0]), 
@@ -326,12 +329,15 @@ static page_map_t getPageMap(uint8_t pageNumber)
     makeEntity(&trimTables[7]),
 #endif
   }; 
+  static constexpr entity_t flexAfrPageMap[] PROGMEM = {
+    makeEntity(&flexAfrPage, sizeof(flexAfrPage)),
+  };
   static constexpr entity_t fuel2PageMap[] PROGMEM = {
     makeEntity(&fuelTable2)
   };
   static constexpr entity_t wmiPageMap[] PROGMEM = {
-    makeEntity(&wmiTable),
-    makeEntity(&vvt2Table),
+    makeEntity(&mapPrediction, sizeof(mapPrediction)),
+    makeEntity(160U-sizeof(mapPrediction)),
     makeEntity(&dwellTable),
     makeEntity(8U),
   };
@@ -378,6 +384,7 @@ static page_map_t getPageMap(uint8_t pageNumber)
     { progOutsPageMap, _countof(progOutsPageMap) },    
     { ign2PageMap, _countof(ign2PageMap) },
     { boostVvt2PageMap, _countof(boostVvt2PageMap) },
+    { flexAfrPageMap, _countof(flexAfrPageMap) },
   };
 
   if (pageNumber>=MAX_PAGE_NUM)
@@ -485,7 +492,11 @@ bool setPageValue(uint8_t pageNum, uint16_t pageOffset, byte value)
 {
   page_iterator_t iter = map_page_offset_to_entity(pageNum, pageOffset);
 
-  return setEntityValue(iter.entity, pageOffsetToEntityOffset(iter, pageOffset), value);
+  // Echo-only: preserve shared-byte settings while masking removed functions.
+  if (pageNum == warmupPage) value = echoMaskPage10(pageOffset, value);
+  const bool changed = setEntityValue(iter.entity, pageOffsetToEntityOffset(iter, pageOffset), value);
+  if (changed && (pageNum==afrMapPage || pageNum==flexAfrMapPage)) invalidateFlexTargetCache();
+  return changed;
 }
 
 byte getPageValue(uint8_t pageNum, uint16_t pageOffset)

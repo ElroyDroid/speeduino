@@ -33,6 +33,176 @@ struct StepperIdle
 
 static uint8_t idleUpOutputHIGH = HIGH; // Used to invert the idle Up Output 
 static uint8_t idleUpOutputLOW = LOW;   // Used to invert the idle Up Output 
+
+// v26 closed-loop PWM idle dashpot state.
+// The throttle must first open above idleDashpotMaxTPS before a dashpot event
+// can be triggered. This prevents the follower continuously re-triggering while
+// the engine is simply sitting at idle.
+static bool idleDashpotArmed = false;
+static bool idleDashpotActive = false;
+static uint8_t idleDashpotStartDuty = 0U;
+static uint32_t idleDashpotStartTime = 0U;
+static bool idleDashpotDecayStarted = false;
+
+// v30.6 smooth stall-saver release state. The rescue airflow is latched as an
+// absolute duty floor, then handed back to the normal idle controller through
+// an optional hold + linear decay instead of disappearing in one loop.
+static bool idleStallSaverRescuing = false;
+static bool idleStallSaverReleaseActive = false;
+static uint8_t idleStallSaverReleaseStartDuty = 0U;
+static uint8_t idleStallSaverReleaseBaseDuty = 0U;
+static uint32_t idleStallSaverReleaseStartTime = 0U;
+
+static inline void resetIdleStallSaverRelease(void)
+{
+  idleStallSaverRescuing = false;
+  idleStallSaverReleaseActive = false;
+  idleStallSaverReleaseStartDuty = 0U;
+  idleStallSaverReleaseBaseDuty = 0U;
+  idleStallSaverReleaseStartTime = 0U;
+}
+
+static inline uint16_t getIdleStallSaverHoldMs(void)
+{
+  // 2-bit preset: 0, 250, 500, 750 ms.
+  return (uint16_t)configPage15.idleStallSaverHoldPreset * 250U;
+}
+
+static inline uint16_t getIdleStallSaverDecayMs(void)
+{
+  // 3-bit preset: 250, 500, 750, 1000, 1250, 1500, 2000, 2500 ms.
+  static const uint16_t decayMs[8] = {250U, 500U, 750U, 1000U, 1250U, 1500U, 2000U, 2500U};
+  return decayMs[configPage15.idleStallSaverDecayPreset & 0x07U];
+}
+
+static inline void resetIdleDashpot(void)
+{
+  idleDashpotArmed = false;
+  idleDashpotActive = false;
+  idleDashpotStartDuty = 0U;
+  idleDashpotStartTime = 0U;
+  idleDashpotDecayStarted = false;
+}
+
+/**
+ * Return the dashpot PWM-duty adder in percent.
+ *
+ * Activation:
+ * - feature enabled
+ * - engine running
+ * - PWM closed-loop idle mode
+ * - throttle was previously above the configured TPS threshold
+ * - throttle has now returned below/equal to that threshold
+ *
+ * Taper:
+ * - time taper: linear from the configured adder to zero over decay time
+ * - RPM taper: full adder at target + Start RPM, zero at target + End RPM
+ * The lower of the two tapers is used so the valve cannot hold RPM up once the
+ * engine has reached the normal closed-loop idle region.
+ */
+static uint8_t getIdleDashpotAdderPercent(void)
+{
+  if (configPage15.idleDashpotEnabled == 0U ||
+      currentStatus.rotationStatus != EngineRotationStatus::Running ||
+      (configPage6.iacAlgorithm != IAC_ALGORITHM_PWM_CL &&
+       configPage6.iacAlgorithm != IAC_ALGORITHM_PWM_OLCL))
+  {
+    resetIdleDashpot();
+    return 0U;
+  }
+
+  const uint8_t maxTpsRaw = configPage15.idleDashpotMaxTPS;
+  const uint8_t currentTpsRaw = currentStatus.TPS;
+
+  // Opening the throttle cancels any current event and arms the next return.
+  if (currentTpsRaw > maxTpsRaw)
+  {
+    idleDashpotArmed = true;
+    idleDashpotActive = false;
+    return 0U;
+  }
+
+  const uint16_t targetRpm = (uint16_t)currentStatus.CLIdleTarget * 10U;
+  const uint16_t startAbove = (uint16_t)configPage15.idleDashpotStartRPMdiv10 * 10U;
+  const uint16_t endAbove = (uint16_t)configPage15.idleDashpotEndRPMdiv10 * 10U;
+  const uint16_t rpmAboveTarget = (currentStatus.RPM > targetRpm) ? (currentStatus.RPM - targetRpm) : 0U;
+
+  // Start one dashpot event when the throttle returns closed.
+  if (idleDashpotArmed)
+  {
+    idleDashpotArmed = false;
+    if (rpmAboveTarget > endAbove && configPage15.idleDashpotAdder > 0U)
+    {
+      idleDashpotActive = true;
+      idleDashpotStartDuty = (configPage15.idleDashpotAdder > 100U) ? 100U : configPage15.idleDashpotAdder;
+      // Legacy behaviour starts the timer immediately at throttle closure.
+      // Optional v30.5 behaviour holds full dashpot above the configured Start RPM
+      // and begins time decay only when RPM enters the catch zone.
+      idleDashpotDecayStarted = (configPage15.idleDashpotHoldAboveStart == 0U) || (rpmAboveTarget <= startAbove);
+      idleDashpotStartTime = millis();
+    }
+  }
+
+  if (!idleDashpotActive) { return 0U; }
+
+  // Do not allow the follower to push below/at the configured end threshold.
+  if (rpmAboveTarget <= endAbove)
+  {
+    idleDashpotActive = false;
+    return 0U;
+  }
+
+  uint8_t rpmDuty = idleDashpotStartDuty;
+  if (startAbove > endAbove && rpmAboveTarget < startAbove)
+  {
+    const uint32_t numerator = (uint32_t)idleDashpotStartDuty * (rpmAboveTarget - endAbove);
+    rpmDuty = (uint8_t)(numerator / (startAbove - endAbove));
+  }
+
+  uint8_t timeDuty = idleDashpotStartDuty;
+  const uint32_t decayMs = (uint32_t)configPage15.idleDashpotDecay10ms * 10UL;
+  if (decayMs > 0U)
+  {
+    // Haltech-style catch behaviour: optionally hold the full dashpot while RPM
+    // is above the configured Start RPM. Start the decay clock only once RPM
+    // falls into the catch region. This stops the timer expiring during a long
+    // coast-down before the engine actually reaches idle.
+    if (!idleDashpotDecayStarted && rpmAboveTarget <= startAbove)
+    {
+      idleDashpotDecayStarted = true;
+      idleDashpotStartTime = millis();
+    }
+
+    if (idleDashpotDecayStarted)
+    {
+      const uint32_t elapsed = millis() - idleDashpotStartTime;
+      if (elapsed >= decayMs)
+      {
+        idleDashpotActive = false;
+        return 0U;
+      }
+      timeDuty = (uint8_t)(((uint32_t)idleDashpotStartDuty * (decayMs - elapsed)) / decayMs);
+    }
+  }
+
+  uint8_t result = (rpmDuty < timeDuty) ? rpmDuty : timeDuty;
+
+  // If the existing Idle Up input is active (the user's A/C relay input), add
+  // the configured Idle Up amount a second time only during the dashpot event.
+  // The extra amount follows the same RPM/time taper, so it is strongest while
+  // catching a fast RPM fall and disappears before normal steady idle.
+  if (result > 0U && configPage15.idleDashpotAcCatch != 0U && currentStatus.idleUpActive && idleDashpotStartDuty > 0U)
+  {
+    const uint8_t acCatchMax = (configPage2.idleUpAdder > 100U) ? 100U : configPage2.idleUpAdder;
+    const uint8_t acCatch = (uint8_t)(((uint16_t)acCatchMax * result) / idleDashpotStartDuty);
+    const uint16_t combined = (uint16_t)result + acCatch;
+    result = (combined > 100U) ? 100U : (uint8_t)combined;
+  }
+
+  if (result == 0U) { idleDashpotActive = false; }
+  return result;
+}
+
 static uint8_t idleCounter; //Used for tracking the number of calls to the idle control function
 static uint8_t idleTaper;
 
@@ -476,6 +646,7 @@ void idleControl(void)
         idle_cl_target_rpm = (uint16_t)currentStatus.CLIdleTarget * 10; //Multiply the byte target value back out by 10
         if( BIT_CHECK(currentStatus.LOOP_TIMER, BIT_TIMER_1HZ) ) { setIdlePidTunings(configPage6); } //Re-read the PID settings once per second
         
+        const uint8_t dashpotAdder = getIdleDashpotAdderPercent();
         PID_computed = idlePID.compute(millis(), currentStatus.RPM, &idle_pid_target_value);
         long TEMP_idle_pwm_target_value;
         if(PID_computed == true)
@@ -498,6 +669,15 @@ void idleControl(void)
             // Add Idle Up amount if active
             // Again, we use configPage15.airConIdleSteps * idle_pwm_max_count / 100 because we are adding percentage steps, but the loop doesn't operate in percentage steps - it works in PWM count
             TEMP_idle_pwm_target_value += percentage(configPage2.idleUpAdder, idle_pwm_max_count<<2);
+            if(TEMP_idle_pwm_target_value > (idle_pwm_max_count<<2)) { TEMP_idle_pwm_target_value = (idle_pwm_max_count<<2); }
+          }
+
+          // Add dashpot/follower duty after the closed-loop PID and other feed-forward
+          // terms. It is intentionally outside the PID so it can catch RPM quickly
+          // during throttle return without winding the integral term.
+          if (dashpotAdder > 0U)
+          {
+            TEMP_idle_pwm_target_value += percentage(dashpotAdder, idle_pwm_max_count<<2);
             if(TEMP_idle_pwm_target_value > (idle_pwm_max_count<<2)) { TEMP_idle_pwm_target_value = (idle_pwm_max_count<<2); }
           }
 
@@ -544,30 +724,81 @@ void idleControl(void)
           if(FeedForwardTerm > (idle_pwm_max_count<<2)) { FeedForwardTerm = (idle_pwm_max_count<<2); }
         }
         
-        // Fixed this by putting it here, however I have not tested it. It used to be after the calculation of idle_pwm_target_value, meaning the percentage would update in currentStatus, but the idle would not actually increase.
-        if(currentStatus.idleUpActive == true)
-        { 
-          // Add Idle Up amount if active
-          // Again, we are adding percentage steps, but the loop doesn't operate in percentage steps - it works in PWM count <<2 (PWM count * 4)
-          FeedForwardTerm += percentage(configPage2.idleUpAdder, (idle_pwm_max_count<<2));
-          if(FeedForwardTerm > (idle_pwm_max_count<<2)) { FeedForwardTerm = (idle_pwm_max_count<<2); }
-        }
-        
-    
+        // v30.7: A/C relay idle-up is deliberately NOT included in the PID
+        // feed-forward. The final PWM gets this offset *after* the PID and
+        // VSS/dashpot handover, so negative PID trim cannot cancel it.
+
         idle_cl_target_rpm = (uint16_t)currentStatus.CLIdleTarget * 10U; //Multiply the byte target value back out by 10
         if( BIT_CHECK(currentStatus.LOOP_TIMER, BIT_TIMER_1HZ) ) { setIdlePidTunings(configPage6); } //Re-read the PID settings once per second
-        if((currentStatus.RPM - idle_cl_target_rpm > configPage2.iacRPMlimitHysteresis*10) || (currentStatus.TPS > configPage2.iacTPSlimit)){ //reset integral to zero when TPS is bigger than set value in TS (opening throttle so not idle anymore). OR when RPM higher than Idle Target + RPM Histeresis (coming back from high rpm with throttle closed)
+        // v27: Do not repeatedly reset the idle integral merely because RPM is
+        // above the idle target while the throttle is closed. That prevented the
+        // closed-loop controller from learning a negative correction while the
+        // dashpot was catching the return to idle, which could leave the engine
+        // hanging above target. Reset the integral only while the throttle is
+        // actually open above the configured idle TPS threshold.
+        if(currentStatus.TPS > configPage2.iacTPSlimit)
+        {
           idlePID.resetIntegeral();
         }
         
-        idlePID.setFeedForwardTerm(FeedForwardTerm);
-        PID_computed = idlePID.compute(millis(), currentStatus.RPM, &idle_pid_target_value);
-
-        if(PID_computed == true)
+        // Dashpot/follower is a temporary feed-forward airflow term. The PID still
+        // trims around it, while the RPM taper prevents a hanging idle near target.
+        const uint8_t dashpotAdder = getIdleDashpotAdderPercent();
+        if (dashpotAdder > 0U)
         {
-          idle_pwm_target_value = idle_pid_target_value>>2; //increased resolution
-          currentStatus.idleLoad = ((unsigned long)(idle_pwm_target_value * 100UL) / idle_pwm_max_count);
+          FeedForwardTerm += percentage(dashpotAdder, (idle_pwm_max_count<<2));
+          if(FeedForwardTerm > (idle_pwm_max_count<<2)) { FeedForwardTerm = (idle_pwm_max_count<<2); }
         }
+
+        // v29 VSS idle entry:
+        // Above the configured vehicle-speed threshold, use the normal open-loop
+        // feed-forward + dashpot/A-C/idle-up airflow but do not let the idle PID
+        // chase RPM. This prevents closed-loop idle corrections while the car is
+        // still rolling. Once VSS falls to/below the threshold, closed-loop
+        // control resumes normally.
+        const bool idleVssEntryBlocked =
+            (configPage15.idleVssEntryEnabled != 0U)
+            && (configPage2.vssMode != VSS_MODE_OFF)
+            && (currentStatus.vss > configPage15.idleVssEntryKph);
+
+        if (idleVssEntryBlocked)
+        {
+          idlePID.resetIntegeral();
+          idle_pid_target_value = FeedForwardTerm; // PID off while VSS blocked
+
+        }
+        else
+        {
+          idlePID.setFeedForwardTerm(FeedForwardTerm);
+          PID_computed = idlePID.compute(millis(), currentStatus.RPM, &idle_pid_target_value);
+
+          // Output is assembled below from the latest PID result.
+        }
+        // Assemble final PWM on every loop, even between PID sample intervals.
+        // This also makes relay idle-up respond immediately when the input changes.
+        int32_t finalPWMx4 = idle_pid_target_value;
+        if (currentStatus.idleUpActive)
+        {
+          finalPWMx4 += percentage(configPage2.idleUpAdder, idle_pwm_max_count << 2);
+
+          // Optional A/C idle catch floor. Near idle with a closed throttle, do
+          // not command less than (warm OL base + active A/C duty). The legacy
+          // PID is free to command more; this is only a lower bound.
+          if (configPage15.idleAcDutyFloor != 0U
+              && currentStatus.TPS <= configPage2.iacTPSlimit
+              && currentStatus.RPM <= (uint16_t)(idle_cl_target_rpm + 250U))
+          {
+            const uint16_t basePercent = table2D_getValue(&iacPWMTable, temperatureAddOffset(currentStatus.coolant));
+            const uint16_t floorPercent = (basePercent + configPage2.idleUpAdder > 100U)
+                ? 100U : (basePercent + configPage2.idleUpAdder);
+            const int32_t floorPWMx4 = percentage(floorPercent, idle_pwm_max_count << 2);
+            if (finalPWMx4 < floorPWMx4) { finalPWMx4 = floorPWMx4; }
+          }
+        }
+        if (finalPWMx4 < 0) { finalPWMx4 = 0; }
+        if (finalPWMx4 > (int32_t)(idle_pwm_max_count << 2)) { finalPWMx4 = idle_pwm_max_count << 2; }
+        idle_pwm_target_value = (uint16_t)(finalPWMx4 >> 2);
+        currentStatus.idleLoad = ((unsigned long)(idle_pwm_target_value * 100UL) / idle_pwm_max_count);
         idleCounter++;
       }
         
@@ -702,6 +933,209 @@ void idleControl(void)
       break;
   }
   lastDFCOValue = currentStatus.isDFCOActive;
+
+  // v29 idle stall saver. This is an emergency airflow floor layered after the
+  // normal PWM closed-loop calculation. v30.6 optionally smooths the handover
+  // back to normal idle control: once rescue is no longer required, the last
+  // rescue duty is held briefly and then decayed as an absolute duty floor.
+  // This prevents a one-loop drop from (for example) 50% rescue duty back to
+  // 34% normal duty, which can make a loaded engine fall straight through idle
+  // and repeatedly retrigger the saver.
+  const bool stallSaverEligible =
+      (configPage15.idleStallSaverEnabled != 0U)
+      && currentStatus.rotationStatus == EngineRotationStatus::Running
+      && (configPage6.iacAlgorithm == IAC_ALGORITHM_PWM_CL
+          || configPage6.iacAlgorithm == IAC_ALGORITHM_PWM_OLCL)
+      && currentStatus.TPS <= configPage15.idleStallSaverMaxTPS;
+
+  if (stallSaverEligible)
+  {
+    const uint16_t targetRpm = (uint16_t)currentStatus.CLIdleTarget * 10U;
+    const uint16_t startDrop = (uint16_t)configPage15.idleStallSaverStartDiv10 * 10U;
+    uint16_t fullDrop = (uint16_t)configPage15.idleStallSaverFullDiv10 * 10U;
+    if (fullDrop <= startDrop) { fullDrop = startDrop + 10U; }
+
+    const uint8_t normalDuty = currentStatus.idleLoad;
+    bool rescueRequired = false;
+    uint8_t commandedDuty = normalDuty;
+
+    if (currentStatus.RPM < targetRpm)
+    {
+      const uint16_t rpmDeficit = targetRpm - currentStatus.RPM;
+      if (rpmDeficit > startDrop)
+      {
+        const uint8_t rescueDuty = (configPage15.idleStallSaverDuty > 100U)
+                                 ? 100U
+                                 : configPage15.idleStallSaverDuty;
+
+        if (rescueDuty > normalDuty)
+        {
+          rescueRequired = true;
+          commandedDuty = rescueDuty;
+          if (rpmDeficit < fullDrop)
+          {
+            const uint16_t range = fullDrop - startDrop;
+            const uint16_t intoRange = rpmDeficit - startDrop;
+            const uint16_t dutyRange = rescueDuty - normalDuty;
+            commandedDuty = normalDuty
+                          + (uint8_t)(((uint32_t)dutyRange * intoRange + (range / 2U)) / range);
+          }
+        }
+      }
+    }
+
+    if (rescueRequired)
+    {
+      // A new rescue event cancels any previous release ramp. Remember both the
+      // actual rescue duty and the underlying normal duty so the subsequent
+      // release can taper only the extra airflow that stall saver supplied.
+      idleStallSaverRescuing = true;
+      idleStallSaverReleaseActive = false;
+      idleStallSaverReleaseStartDuty = commandedDuty;
+      idleStallSaverReleaseBaseDuty = normalDuty;
+
+      if (commandedDuty > currentStatus.idleLoad)
+      {
+        currentStatus.idleLoad = commandedDuty;
+        idle_pwm_target_value = percentage(currentStatus.idleLoad, idle_pwm_max_count);
+      }
+    }
+    else if (configPage15.idleStallSaverSmoothRelease != 0U)
+    {
+      if (idleStallSaverRescuing)
+      {
+        // Rescue has just cleared. Start the configured handover timer from the
+        // last rescue level. The floor is absolute, so PID/feed-forward can still
+        // command more duty if the engine genuinely needs it.
+        idleStallSaverRescuing = false;
+        idleStallSaverReleaseActive = true;
+        idleStallSaverReleaseStartTime = millis();
+      }
+
+      if (idleStallSaverReleaseActive)
+      {
+        const uint16_t holdMs = getIdleStallSaverHoldMs();
+        const uint16_t decayMs = getIdleStallSaverDecayMs();
+        const uint32_t elapsed = millis() - idleStallSaverReleaseStartTime;
+        uint8_t releaseFloor = idleStallSaverReleaseBaseDuty;
+
+        if (elapsed < holdMs)
+        {
+          releaseFloor = idleStallSaverReleaseStartDuty;
+        }
+        else
+        {
+          const uint32_t decayElapsed = elapsed - holdMs;
+          if (decayElapsed >= decayMs)
+          {
+            idleStallSaverReleaseActive = false;
+          }
+          else
+          {
+            const uint8_t extraStart = (idleStallSaverReleaseStartDuty > idleStallSaverReleaseBaseDuty)
+                                     ? (idleStallSaverReleaseStartDuty - idleStallSaverReleaseBaseDuty)
+                                     : 0U;
+            const uint8_t extraNow = (uint8_t)(((uint32_t)extraStart * (decayMs - decayElapsed)) / decayMs);
+            releaseFloor = idleStallSaverReleaseBaseDuty + extraNow;
+          }
+        }
+
+        if (idleStallSaverReleaseActive && releaseFloor > currentStatus.idleLoad)
+        {
+          currentStatus.idleLoad = releaseFloor;
+          idle_pwm_target_value = percentage(currentStatus.idleLoad, idle_pwm_max_count);
+        }
+      }
+    }
+    else
+    {
+      // Preserve legacy behaviour exactly when smooth release is disabled.
+      resetIdleStallSaverRelease();
+    }
+  }
+  else
+  {
+    resetIdleStallSaverRelease();
+  }
+
+  // Normal rotational-idle PWM air override. While rotational idle is active the
+  // configured valve duty is held fixed; RPM is governed by progressive cylinder
+  // cuts in engineProtection.cpp. Overheat protection
+  // below is evaluated afterwards and therefore retains priority if both are active.
+  bool normalRotIdleEligible = false;
+  if (configPage15.rotationalIdleMode != 0U &&
+      currentStatus.rotationStatus == EngineRotationStatus::Running &&
+      currentStatus.TPS <= configPage15.rotationalIdleMaxTPS)
+  {
+    const bool cltActive = currentStatus.coolant >= temperatureRemoveOffset(configPage15.rotationalIdleMinCLT);
+    bool switchActive = false;
+    if (configPage15.rotationalIdleMode >= 2U && rotationalIdleInputPin != NOT_A_PIN)
+    {
+      const bool high = digitalRead(rotationalIdleInputPin) != 0;
+      switchActive = configPage15.rotationalIdlePolarity ? high : !high;
+    }
+
+    switch (configPage15.rotationalIdleMode)
+    {
+      case 1: normalRotIdleEligible = cltActive; break;
+      case 2: normalRotIdleEligible = switchActive; break;
+      case 3: normalRotIdleEligible = cltActive || switchActive; break;
+      default: break;
+    }
+  }
+
+  // RPM entry/exit hysteresis keeps the fixed RI valve duty out of normal
+  // overrun. This is intentionally mirrored in engineProtection.cpp so the
+  // airflow override and rotating cut enable/disable together.
+  static bool normalRotIdleRpmLatched = false;
+  const uint16_t normalRiEndRPM = RPM_COARSE.toUser(configPage15.rotationalIdleMaxRPMdiv100);
+  const uint16_t normalRiEntryRPM = (configPage15.rotationalIdleEntryRPM != 0U)
+    ? configPage15.rotationalIdleEntryRPM
+    : (uint16_t)(normalRiEndRPM + 300U);
+  uint16_t normalRiExitRPM = (configPage15.rotationalIdleExitRPM != 0U)
+    ? configPage15.rotationalIdleExitRPM
+    : (uint16_t)(normalRiEntryRPM + 200U);
+  if (normalRiExitRPM <= normalRiEntryRPM) { normalRiExitRPM = normalRiEntryRPM + 100U; }
+
+  if (!normalRotIdleEligible || currentStatus.rotationStatus != EngineRotationStatus::Running)
+  {
+    normalRotIdleRpmLatched = false;
+  }
+  else if (!normalRotIdleRpmLatched && currentStatus.RPM <= normalRiEntryRPM)
+  {
+    normalRotIdleRpmLatched = true;
+  }
+  else if (normalRotIdleRpmLatched && currentStatus.RPM >= normalRiExitRPM)
+  {
+    normalRotIdleRpmLatched = false;
+  }
+
+  const bool normalRotIdleActive = normalRotIdleEligible && normalRotIdleRpmLatched;
+
+  if (normalRotIdleActive && isPwmIac(configPage6))
+  {
+    currentStatus.idleLoad = (configPage15.rotationalIdleIAC > 100U) ? 100U : configPage15.rotationalIdleIAC;
+    idle_pwm_target_value = percentage(currentStatus.idleLoad, idle_pwm_max_count);
+  }
+
+  // Overheat air-pump mode: hold the configured IAC duty for the complete
+  // latched low-TPS overheat condition. RPM only governs cylinder-cut severity in
+  // engineProtection.cpp; it must not switch the airflow off above the protection
+  // ceiling. Limited to PWM IAC; no throttle/stepper override is added.
+  static bool overheatIacLatched = false;
+  const int16_t overheatIacOnCLT = temperatureRemoveOffset(configPage15.overheatAirPumpCLT);
+  const int16_t overheatIacOffCLT = overheatIacOnCLT - configPage15.overheatAirPumpHysteresis;
+  if (!configPage15.overheatAirPumpEnabled) { overheatIacLatched = false; }
+  else if (!overheatIacLatched && currentStatus.coolant >= overheatIacOnCLT) { overheatIacLatched = true; }
+  else if (overheatIacLatched && currentStatus.coolant <= overheatIacOffCLT) { overheatIacLatched = false; }
+
+  if (overheatIacLatched && isPwmIac(configPage6) &&
+      currentStatus.rotationStatus == EngineRotationStatus::Running &&
+      currentStatus.TPS <= configPage15.overheatAirPumpMaxTPS)
+  {
+    currentStatus.idleLoad = (configPage15.overheatAirPumpIAC > 100U) ? 100U : configPage15.overheatAirPumpIAC;
+    idle_pwm_target_value = percentage(currentStatus.idleLoad, idle_pwm_max_count);
+  }
 
   //Check for 100% and 0% DC on PWM idle
   if (isPwmIac(configPage6))

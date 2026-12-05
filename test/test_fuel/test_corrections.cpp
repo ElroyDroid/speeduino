@@ -10,6 +10,7 @@
 #include "src/PID/PID.h"
 
 extern byte correctionWUE(void);
+extern uint16_t flexBlendE100(uint16_t petrolValue, uint16_t e85Value);
 extern table2D_u8_u8_10 WUETable; ///< 10 bin Warm Up Enrichment map (2D)
 
 static void setup_wue_table(void) {
@@ -1744,10 +1745,30 @@ static void test_corrections_correctionsFuel(void) {
   RUN_TEST_P(test_corrections_correctionsFuel_clip_limit);
 }
 
+
+static void test_flex_startup_blend(void)
+{
+  configPage2.flexEnabled = 0; configPage15.flexStartupEnabled = 1; currentStatus.ethanolPct = 100;
+  TEST_ASSERT_EQUAL_UINT16(100, flexBlendE100(100, 200));
+  configPage2.flexEnabled = 1; configPage15.flexStartupEnabled = 0;
+  TEST_ASSERT_EQUAL_UINT16(100, flexBlendE100(100, 200));
+  configPage15.flexStartupEnabled = 1; currentStatus.ethanolPct = 0;
+  TEST_ASSERT_EQUAL_UINT16(100, flexBlendE100(100, 200));
+  currentStatus.ethanolPct = 50;
+  TEST_ASSERT_EQUAL_UINT16(150, flexBlendE100(100, 200));
+  currentStatus.ethanolPct = 100;
+  TEST_ASSERT_EQUAL_UINT16(200, flexBlendE100(100, 200));
+  currentStatus.ethanolPct = 100;
+  TEST_ASSERT_EQUAL_UINT16(200, flexBlendE100(100, 200)); // E100 endpoint
+  currentStatus.ethanolPct = 50;
+  TEST_ASSERT_EQUAL_UINT16(150, flexBlendE100(200, 100)); // decreasing calibration also blends correctly
+}
+
 void testCorrections()
 {
   SET_UNITY_FILENAME() {
     test_corrections_WUE();
+    RUN_TEST_P(test_flex_startup_blend);
     test_corrections_dfco();
     test_corrections_TAE(); //TPS based accel enrichment corrections
     test_corrections_MAE(); //MAP based accel enrichment corrections

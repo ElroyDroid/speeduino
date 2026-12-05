@@ -19,7 +19,7 @@ static void test_calculatePageCRC32(void)
     TEST_ASSERT_EQUAL_UINT32(0x3C15D3B7, calculatePageCRC32(boostvvtPage2));
 
     setPageValues_Incremental(wmiMapPage, 'X');
-    TEST_ASSERT_EQUAL_UINT32(0xD2F67FBE, calculatePageCRC32(wmiMapPage));
+    TEST_ASSERT_EQUAL_UINT32(0x8AE86351, calculatePageCRC32(wmiMapPage));
 }
 
 void testPageCrc(void) {

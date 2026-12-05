@@ -1,20 +1,21 @@
 #pragma once
 
-#include "../../pins/outputPin.h"
+#include "../../pins/boardOutputPin.h"
 
 namespace fuelPumpController {
 
-namespace detail {
+namespace detsil {
 
 struct pump_state_t
 {
-    outputPin_t pump_pin;
+    boardOutputPin_t pump_pin;
     uint8_t fpPrimeTime = 0; ///< The time (in seconds, based on @ref statuses.secl) that the fuel pump started priming
-    uint8_t offDelay = 0;
+    bool isPumpOn : 1;
     bool isPrimingComplete : 1;
 
     pump_state_t(void)
-    : isPrimingComplete(false)
+    : isPumpOn(false)
+    , isPrimingComplete(false)
     {
     }
 };

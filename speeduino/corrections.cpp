@@ -24,6 +24,8 @@ There are 2 top level functions that call more detailed corrections for Fuel and
 //************************************************************************************************************
 
 #include "globals.h"
+#include "flex_afr.h"
+#include "fuel_film.h"
 #include "corrections.h"
 #include "elapsed_time.h"
 #include "timers.h"
@@ -52,9 +54,18 @@ static uint8_t dfcoTaper;
 TESTABLE_CONSTEXPR table2D_u8_u8_4 taeTable(&configPage4.taeBins, &configPage4.taeValues);
 TESTABLE_CONSTEXPR table2D_u8_u8_4 maeTable(&configPage4.maeBins, &configPage4.maeRates);
 TESTABLE_CONSTEXPR table2D_u8_u8_10 WUETable(&configPage4.wueBins, &configPage2.wueValues);
+TESTABLE_CONSTEXPR table2D_u8_u8_10 FlexWUETable(&configPage4.wueBins, &configPage15.flexWueValues);
 TESTABLE_CONSTEXPR table2D_u8_u8_4 ASETable(&configPage2.aseBins, &configPage2.asePct);
+TESTABLE_CONSTEXPR table2D_u8_u8_4 FlexASETable(&configPage2.aseBins, &configPage15.flexAsePct);
+TESTABLE_CONSTEXPR table2D_u8_u8_4 FlexASECountTable(&configPage2.aseBins, &configPage15.flexAseCount);
+TESTABLE_CONSTEXPR table2D_u8_u8_4 FlexTAETable(&configPage4.taeBins, &configPage15.flexTaeRates);
+TESTABLE_CONSTEXPR table2D_u8_u8_4 FlexMAETable(&configPage4.maeBins, &configPage15.flexMaeRates);
+// Transient ignition torque smoothing uses its own TPSdot curve, independent of
+// fuel acceleration-enrichment calibration and fuel type.
+TESTABLE_CONSTEXPR table2D_u8_u8_4 FlexAEColdTable(&configPage15.flexAeColdBins, &configPage15.flexAeColdPct);
 TESTABLE_CONSTEXPR table2D_u8_u8_4 ASECountTable(&configPage2.aseBins, &configPage2.aseCount);
 TESTABLE_CONSTEXPR table2D_u8_u8_4 crankingEnrichTable(&configPage10.crankingEnrichBins, &configPage10.crankingEnrichValues);
+TESTABLE_CONSTEXPR table2D_u8_u8_4 FlexCrankingEnrichTable(&configPage10.crankingEnrichBins, &configPage15.flexCrankingValues);
 TESTABLE_CONSTEXPR table2D_u8_u8_6 dwellVCorrectionTable(&configPage6.voltageCorrectionBins, &configPage4.dwellCorrectionValues);
 TESTABLE_CONSTEXPR table2D_u8_u8_6 injectorVCorrectionTable(&configPage6.voltageCorrectionBins, &configPage6.injVoltageCorrectionValues);
 TESTABLE_CONSTEXPR table2D_u8_u8_9 IATDensityCorrectionTable(&configPage6.airDenBins, &configPage6.airDenRates);
@@ -65,13 +76,27 @@ TESTABLE_CONSTEXPR table2D_u8_u8_6 CLTAdvanceTable(&configPage4.cltAdvBins, &con
 TESTABLE_CONSTEXPR table2D_u8_u8_6 flexFuelTable(&configPage10.flexFuelBins, &configPage10.flexFuelAdj);
 TESTABLE_CONSTEXPR table2D_u8_u8_6 flexAdvTable(&configPage10.flexAdvBins, &configPage10.flexAdvAdj);
 TESTABLE_CONSTEXPR table2D_u8_u8_6 fuelTempTable(&configPage10.fuelTempBins, &configPage10.fuelTempValues);
-TESTABLE_CONSTEXPR table2D_u8_u8_6 wmiAdvTable(&configPage10.wmiAdvBins, &configPage10.wmiAdvAdj);
 
 // Constant that represents "no fuel correction"
 static constexpr uint8_t NO_FUEL_CORRECTION = ONE_HUNDRED_PCT;
 // Constant that represents the baseline fuel correction to be modified
 // (yes, it's the same as NO_FUEL_CORRECTION, but captures a slightly different concept)
 static constexpr uint8_t BASELINE_FUEL_CORRECTION = ONE_HUNDRED_PCT;
+
+// Blend the normal E0 calibration toward the E100 endpoint using actual ethanol content.
+// 0% = primary table, 100% = E100 table, intermediate blends are linear.
+TESTABLE_INLINE_STATIC uint16_t flexBlendE100(uint16_t petrolValue, uint16_t e100Value)
+{
+  if (configPage2.flexEnabled == 0U) { return petrolValue; }
+  const uint8_t rawEthanol = currentStatus.ethanolPct;
+  const uint8_t ethanol = (rawEthanol > 100U) ? 100U : rawEthanol;
+  const int32_t delta = (int32_t)e100Value - (int32_t)petrolValue;
+  const int32_t numerator = delta * ethanol;
+  const int32_t rounded = numerator >= 0 ? (numerator + 50) : (numerator - 50);
+  const int32_t blended = (int32_t)petrolValue + (rounded / 100);
+  return (uint16_t)(std::max)((int32_t)0, blended);
+}
+
 
 static void setEgoPidTunings(const config6 &page6) {
   egoPID.setOutputLimits(-page6.egoLimit, page6.egoLimit); 
@@ -122,7 +147,10 @@ TESTABLE_INLINE_STATIC uint8_t correctionWUE(void)
     else
     {
       currentStatus.wueIsActive = true;
-      WUEValue = table2D_getValue(&WUETable, temperatureAddOffset(currentStatus.coolant));
+      const uint8_t temp = temperatureAddOffset(currentStatus.coolant);
+      const uint8_t petrolWue = table2D_getValue(&WUETable, temp);
+      const uint8_t e100Wue = table2D_getValue(&FlexWUETable, temp);
+      WUEValue = (uint8_t)flexBlendE100(petrolWue, e100Wue);
     }
   }
 
@@ -136,8 +164,10 @@ Additional fuel % to be added when the engine is cranking
 */
 
 static inline uint16_t lookUpCrankingEnrichmentPct(void) {
-  return CRANKING_ENRICHMENT.toUser( 
-                        table2D_getValue(&crankingEnrichTable, temperatureAddOffset(currentStatus.coolant)));
+  const uint8_t temp = temperatureAddOffset(currentStatus.coolant);
+  const uint16_t petrol = CRANKING_ENRICHMENT.toUser(table2D_getValue(&crankingEnrichTable, temp));
+  const uint16_t e100 = CRANKING_ENRICHMENT.toUser(table2D_getValue(&FlexCrankingEnrichTable, temp));
+  return flexBlendE100(petrol, e100);
 }
 
 //Taper start value needs to account for ASE that is now running, so total correction does not increase when taper begins
@@ -209,15 +239,19 @@ TESTABLE_INLINE_STATIC uint8_t correctionASE(void)
       // We must use 100ms (rather than CLT_READ_TIMER_BIT) since aseTaper counts tenths of a second.
       
       if (aseTaper==0U // Avoid table lookup if taper is being applied
-       && (currentStatus.runSecs < table2D_getValue(&ASECountTable, temperatureAddOffset(currentStatus.coolant))))
+       && (currentStatus.runSecs < flexBlendE100(table2D_getValue(&ASECountTable, temperatureAddOffset(currentStatus.coolant)), table2D_getValue(&FlexASECountTable, temperatureAddOffset(currentStatus.coolant)))))
       {
         currentStatus.aseIsActive = true;
-        ASEValue = BASELINE_FUEL_CORRECTION + table2D_getValue(&ASETable, temperatureAddOffset(currentStatus.coolant));
+        const uint8_t temp = temperatureAddOffset(currentStatus.coolant);
+        const uint8_t ase = (uint8_t)flexBlendE100(table2D_getValue(&ASETable, temp), table2D_getValue(&FlexASETable, temp));
+        ASEValue = BASELINE_FUEL_CORRECTION + ase;
       } else if ( aseTaper < configPage2.aseTaperTime ) { //Check if we've reached the end of the taper time
         currentStatus.aseIsActive = true;
         ASEValue = BASELINE_FUEL_CORRECTION + (uint8_t)map(aseTaper, 
                                         0U, configPage2.aseTaperTime, 
-                                        table2D_getValue(&ASETable, temperatureAddOffset(currentStatus.coolant)), 0);
+                                        (uint8_t)flexBlendE100(
+                                          table2D_getValue(&ASETable, temperatureAddOffset(currentStatus.coolant)),
+                                          table2D_getValue(&FlexASETable, temperatureAddOffset(currentStatus.coolant))), 0);
         aseTaper = aseTaper + 1U;
       } else {
         // ASE has finished
@@ -274,36 +308,37 @@ static inline uint8_t applyAeRpmTaper(uint8_t accelCorrection) {
   return accelCorrection;
 }
 
-static inline uint16_t applyAeCoolantTaper(uint16_t accelCorrection) {
-  //Apply AE cold coolant modifier, if CLT is less than taper end temperature
-  if ( (accelCorrection!=0U)
-    && (configPage2.aeColdPct!=NO_FUEL_CORRECTION)
-    && (configPage2.aeColdTaperMax>configPage2.aeColdTaperMin)
-    && (currentStatus.coolant < temperatureRemoveOffset(configPage2.aeColdTaperMax) ))
-  {
-    //If CLT is less than taper min temp, apply full modifier on top of accelCorrection
-    if ( currentStatus.coolant <= temperatureRemoveOffset(configPage2.aeColdTaperMin) )
-    {
-      accelCorrection =  (uint16_t)percentageApprox(configPage2.aeColdPct, accelCorrection);
-    }
-    //If CLT is between taper min and max, taper the modifier value and apply it on top of accelCorrection
-    else
-    {
-      // Tune uses 100% as no adjustment, range 100% to 255%. So subtract 100 to get the adjustment, 
-      // scale the adjustment over the coolant RPM range & reapply the 100 offset 
-      const uint8_t coldPct = BASELINE_FUEL_CORRECTION + map( temperatureAddOffset(currentStatus.coolant),
-                                                              configPage2.aeColdTaperMin, configPage2.aeColdTaperMax,
-                                                              configPage2.aeColdPct-ONE_HUNDRED_PCT, 0U);       
-      accelCorrection = (uint16_t)percentageApprox(coldPct, accelCorrection);
-    }
-  }
+static inline uint8_t primaryAeColdCorrection(void) {
+  // Reproduce the normal Speeduino E0 cold-AE taper as a correction percentage.
+  if ((configPage2.aeColdTaperMax <= configPage2.aeColdTaperMin) ||
+      (currentStatus.coolant >= temperatureRemoveOffset(configPage2.aeColdTaperMax))) { return ONE_HUNDRED_PCT; }
+  if (currentStatus.coolant <= temperatureRemoveOffset(configPage2.aeColdTaperMin)) { return configPage2.aeColdPct; }
+  return BASELINE_FUEL_CORRECTION + map(temperatureAddOffset(currentStatus.coolant),
+                                        configPage2.aeColdTaperMin, configPage2.aeColdTaperMax,
+                                        configPage2.aeColdPct - ONE_HUNDRED_PCT, 0U);
+}
 
+static inline uint16_t applyAeCoolantTaper(uint16_t accelCorrection) {
+  if (accelCorrection == 0U) { return accelCorrection; }
+
+  const uint16_t e0ColdPct = primaryAeColdCorrection();
+  const uint16_t storedE100 = table2D_getValue(&FlexAEColdTable, temperatureAddOffset(currentStatus.coolant));
+  // New option uses 4% units, extending the endpoint to 1020% without relocating
+  // any existing EEPROM fields. Disabled = identical v30.7 behaviour.
+  const uint16_t e100ColdPct = configPage15.flexAeColdHighRange ? (storedE100 * 4U) : storedE100;
+  const uint16_t blendedColdPct = flexBlendE100(e0ColdPct, e100ColdPct);
+  if (blendedColdPct != NO_FUEL_CORRECTION) {
+    // Up to 1020% x up to 65535 correction: calculate in 32 bits then saturate.
+    const uint32_t scaled = ((uint32_t)blendedColdPct * accelCorrection + 50U) / 100U;
+    accelCorrection = (uint16_t)(std::min)(scaled, (uint32_t)65000U);
+  }
   return accelCorrection;
 }
 
 static inline uint16_t calcAccelEnrichment(const uint8_t accelCorrection) {
   currentStatus.isAcceleratingTPS = true;
-  return BASELINE_FUEL_CORRECTION + applyAeCoolantTaper(applyAeRpmTaper(accelCorrection));
+  const uint16_t correction = applyAeCoolantTaper(applyAeRpmTaper(accelCorrection));
+  return BASELINE_FUEL_CORRECTION + correction;
 }
 
 static inline uint16_t calcDeccelEnrichment(void) {
@@ -379,7 +414,7 @@ static inline uint16_t mapComputeAe(void) {
   if (currentStatus.mapDOT < 0) {
     aeEnrichment = calcDeccelEnrichment();
   } else if (currentStatus.mapDOT > 0) {
-    aeEnrichment = calcAccelEnrichment(table2D_getValue(&maeTable, MAP_DOT.toRaw(currentStatus.mapDOT)));
+    aeEnrichment = calcAccelEnrichment((uint8_t)flexBlendE100(table2D_getValue(&maeTable, MAP_DOT.toRaw(currentStatus.mapDOT)), table2D_getValue(&FlexMAETable, MAP_DOT.toRaw(currentStatus.mapDOT))));
   } else {
     // Steady state - nothing to do.
   }
@@ -445,7 +480,7 @@ static inline uint16_t tpsComputeAe(void) {
   if (currentStatus.tpsDOT < 0) {
     aeEnrichment = calcDeccelEnrichment();
   } else if (currentStatus.tpsDOT > 0) {
-    aeEnrichment = calcAccelEnrichment(table2D_getValue(&taeTable, TPS_DOT.toRaw(currentStatus.tpsDOT))); 
+    aeEnrichment = calcAccelEnrichment((uint8_t)flexBlendE100(table2D_getValue(&taeTable, TPS_DOT.toRaw(currentStatus.tpsDOT)), table2D_getValue(&FlexTAETable, TPS_DOT.toRaw(currentStatus.tpsDOT)))); 
   } else {
     // Steady state - nothing to do.
   }
@@ -538,9 +573,17 @@ This corrects for changes in air density from movement of the temperature.
 */
 TESTABLE_INLINE_STATIC uint8_t correctionIATDensity(void)
 {
-  // Performance: only update as fast as the sensor is read
-  if( BIT_CHECK(currentStatus.LOOP_TIMER, IAT_READ_TIMER_BIT) ) { 
-    return table2D_getValue(&IATDensityCorrectionTable, temperatureAddOffset(currentStatus.IAT)); //currentStatus.IAT is the actual temperature, values in IATDensityCorrectionTable.axisX are temp+offset
+  // Legacy IAT path remains at 4 Hz. Modelled charge follows RPM/MAP at 50 Hz.
+  // The existing density curve is evaluated at estimated charge temperature,
+  // NOT multiplied by a second density correction.
+  if (flexAfrPage.chargeBiasEnabled == 1U) {
+    if (BIT_CHECK(currentStatus.LOOP_TIMER, BIT_TIMER_50HZ) || BIT_CHECK(currentStatus.LOOP_TIMER, IAT_READ_TIMER_BIT)) {
+      return table2D_getValue(&IATDensityCorrectionTable, temperatureAddOffset(calculateChargeTemperature(currentStatus)));
+    }
+  } else if (BIT_CHECK(currentStatus.LOOP_TIMER, IAT_READ_TIMER_BIT)) {
+    chargeBiasLive = 0U;
+    chargeTemperatureRaw = temperatureAddOffset(currentStatus.IAT);
+    return table2D_getValue(&IATDensityCorrectionTable, temperatureAddOffset(currentStatus.IAT));
   }
   return currentStatus.iatCorrection;
 }
@@ -659,14 +702,14 @@ TESTABLE_INLINE_STATIC uint8_t correctionFuelTemp(void)
 uint8_t calculateAfrTarget(table3d16RpmLoad &afrLookUpTable, const statuses &current, const config2 &page2, const config6 &page6) {
   //afrTarget value lookup must be done if O2 sensor is enabled, and always if incorporateAFR is enabled
   if (page2.incorporateAFR == true) {
-    return get3DTableValue(&afrLookUpTable, current.fuelLoad, current.RPM);
+    return calculateFlexAfrTarget(current);
   }
   if (page6.egoType!=EGO_TYPE_OFF) 
   {
     //Determine whether the Y axis of the AFR target table tshould be MAP (Speed-Density) or TPS (Alpha-N)
     //Note that this should only run after the sensor warmup delay when using Include AFR option,
     if( current.runSecs > page6.ego_sdelay) { 
-      return get3DTableValue(&afrLookUpTable, current.fuelLoad, current.RPM); 
+      return calculateFlexAfrTarget(current); 
     }
     return current.O2; //Catch all
   }
@@ -819,7 +862,10 @@ uint16_t correctionsFuel(void)
 
   sumCorrections = combineCorrections(sumCorrections, correctionCranking());
 
-  currentStatus.AEamount = correctionAccel();
+  if (fuelFilmSelected(configPage2,currentStatus)) {
+    accelEnrichmentOff();
+    currentStatus.AEamount=100U;
+  } else { currentStatus.AEamount = correctionAccel(); }
   if ( (configPage2.aeApplyMode == AE_MODE_MULTIPLIER) || (currentStatus.isDeceleratingTPS) ) // multiply by the AE amount in case of multiplier AE mode or Decel
   {
     sumCorrections = combineCorrections(sumCorrections, currentStatus.AEamount);
@@ -895,35 +941,18 @@ int8_t correctionCrankingFixedTiming(int8_t advance)
 
 TESTABLE_INLINE_STATIC int8_t correctionFlexTiming(int8_t advance)
 {
-  if( configPage2.flexEnabled == 1U ) //Check for flex being enabled
+  // Spark Table Flex Blend replaces the legacy global Flex Timing Advance
+  // correction. Do not add flex advance on top of a blended spark table.
+  if ((configPage2.flexEnabled == 1U) && (configPage10.spark2Mode != SPARK2_MODE_FLEX_BLEND))
   {
     //This gets cast to a signed 8 bit value to allows for negative advance (ie retard) values here.
     currentStatus.flexIgnCorrection = IGNITION_ADVANCE_LARGE.toUser(table2D_getValue(&flexAdvTable, currentStatus.ethanolPct));
     advance = advance + currentStatus.flexIgnCorrection;
   }
-  return advance;
-}
-
-static inline bool isWMIAdvanceEnabled(void) {
-  return (configPage10.wmiEnabled == 1U) 
-      && (configPage10.wmiAdvEnabled == 1U) 
-      && (!currentStatus.wmiTankEmpty);
-}
-
-static inline bool isWMIAdvanceOperational(void) {
-  return (currentStatus.TPS >= configPage10.wmiTPS) 
-      && (currentStatus.RPM >= RPM_COARSE.toUser(configPage10.wmiRPM)) 
-      && (currentStatus.MAP >= MAP.toUser(configPage10.wmiMAP)) 
-      && (temperatureAddOffset(currentStatus.IAT) >= configPage10.wmiIAT);
-}
-
-TESTABLE_INLINE_STATIC int8_t correctionWMITiming(int8_t advance)
-{
-  // TODO: limit rate to MAP update
-  if(isWMIAdvanceEnabled() && isWMIAdvanceOperational()) {
-    advance = advance + IGNITION_ADVANCE_LARGE.toUser(table2D_getValue(&wmiAdvTable, MAP.toRaw(currentStatus.MAP)));
+  else
+  {
+    currentStatus.flexIgnCorrection = 0;
   }
-
   return advance;
 }
 
@@ -1329,6 +1358,104 @@ uint16_t correctionsDwell(uint16_t dwell)
   return dwell;
 }
 
+/** Return transient ignition retard from the first four TPSdot calibration points.
+ * The EEPROM arrays remain 8 elements long for page-layout compatibility, but v22
+ * intentionally uses only elements 0..3.
+ */
+static inline uint8_t getTransientIgnRetard4(uint8_t tpsDotRaw)
+{
+  const byte *bins = configPage15.transientIgnTpsBins;
+  const byte *vals = configPage15.transientIgnRetard;
+
+  if (tpsDotRaw <= bins[0]) { return vals[0]; }
+
+  for (uint8_t i = 1U; i < 4U; i++)
+  {
+    if (tpsDotRaw <= bins[i])
+    {
+      const uint8_t x0 = bins[i - 1U];
+      const uint8_t x1 = bins[i];
+      const uint8_t y0 = vals[i - 1U];
+      const uint8_t y1 = vals[i];
+
+      // Protect against duplicate / out-of-order bins while editing in TunerStudio.
+      if (x1 <= x0) { return y1; }
+
+      const int16_t dy = (int16_t)y1 - (int16_t)y0;
+      const uint16_t dx = (uint16_t)x1 - (uint16_t)x0;
+      const uint16_t pos = (uint16_t)tpsDotRaw - (uint16_t)x0;
+      const int32_t numerator = (int32_t)dy * (int32_t)pos;
+
+      // Round to nearest degree, preserving sign for decreasing curves.
+      const int32_t rounded = (numerator >= 0)
+        ? (numerator + (int32_t)(dx / 2U))
+        : (numerator - (int32_t)(dx / 2U));
+
+      const int16_t result = (int16_t)y0 + (int16_t)(rounded / (int32_t)dx);
+      if (result <= 0) { return 0U; }
+      if (result >= 255) { return 255U; }
+      return (uint8_t)result;
+    }
+  }
+
+  return vals[3];
+}
+
+/** Transient ignition retard for drivetrain torque smoothing during positive TPS transients.
+ * Uses a dedicated 4-point TPSdot-versus-retard curve, independent of fuel AE.
+ * When TPSdot returns to zero/negative, the last retard value tapers linearly
+ * back to zero over the configured decay time.
+ */
+static inline int8_t correctionTransientIgnRetard(int8_t advance)
+{
+  static uint8_t appliedRetard = 0U;
+  static uint8_t decayStartRetard = 0U;
+  static uint32_t decayStartUs = 0UL;
+  static bool wasActive = false;
+
+  if (!configPage15.transientIgnRetardEnabled ||
+      currentStatus.rotationStatus != EngineRotationStatus::Running ||
+      currentStatus.RPM < RPM_COARSE.toUser(configPage15.transientIgnMinRPMdiv100))
+  {
+    appliedRetard = 0U;
+    decayStartRetard = 0U;
+    wasActive = false;
+    return advance;
+  }
+
+  const bool active = (currentStatus.tpsDOT > 0);
+  const uint32_t now = micros();
+
+  if (active)
+  {
+    appliedRetard = getTransientIgnRetard4(TPS_DOT.toRaw(currentStatus.tpsDOT));
+    decayStartRetard = appliedRetard;
+    decayStartUs = now;
+    wasActive = true;
+  }
+  else if (wasActive)
+  {
+    decayStartRetard = appliedRetard;
+    decayStartUs = now;
+    wasActive = false;
+  }
+  else if (appliedRetard > 0U)
+  {
+    const uint32_t decayUs = (uint32_t)configPage15.transientIgnDecay10ms * 10000UL;
+    if (decayUs == 0UL || (uint32_t)(now - decayStartUs) >= decayUs)
+    {
+      appliedRetard = 0U;
+    }
+    else
+    {
+      const uint32_t remaining = decayUs - (uint32_t)(now - decayStartUs);
+      appliedRetard = (uint8_t)(((uint32_t)decayStartRetard * remaining + decayUs - 1UL) / decayUs);
+    }
+  }
+
+  return (int8_t)((int16_t)advance - (int16_t)appliedRetard);
+}
+
 /** Dispatch calculations for all ignition related corrections.
  * @param base_advance - Base ignition advance (deg. ?)
  * @return Advance considering all (~12) individual corrections
@@ -1337,7 +1464,6 @@ int8_t correctionsIgn(int8_t base_advance)
 {
   int8_t advance;
   advance = correctionFlexTiming(base_advance);
-  advance = correctionWMITiming(advance);
   advance = correctionIATretard(advance);
   advance = correctionCLTadvance(advance);
   advance = correctionIdleAdvance(advance);
@@ -1348,6 +1474,7 @@ int8_t correctionsIgn(int8_t base_advance)
   advance = correctionKnockTiming(advance, micros(), getAnalogKnock);
 
   advance = correctionDFCOignition(advance);
+  advance = correctionTransientIgnRetard(advance);
 
   //Fixed timing check must go last
   advance = correctionFixedTiming(advance);

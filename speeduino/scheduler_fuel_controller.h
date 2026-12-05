@@ -61,7 +61,7 @@ void startFuelSchedulers(void);
 void stopFuelSchedulers(void);
 
 /** @brief Start priming the fuel system */
-void beginInjectorPriming(const statuses &current, const config4 &page4);
+uint16_t beginInjectorPriming(const statuses &current, const config4 &page4);
 
 /** @brief Initialise this module */
 void initialiseFuelSchedules(statuses &current, config2 &page2, const config4 &page4, config6 &page6, config10 &page10, const pinNumbers_t &pins);

@@ -1,3 +1,7 @@
+# Echo v31.3 MAP prediction fix PRETEST
+
+See [v31.3 release and test instructions](V31_3_MAP_PREDICTION_FIX_PRETEST.md) before compiling or flashing.
+
 <div align="center">
 
 <img src="https://github.com/speeduino/wiki.js/raw/master/img/Speeduino%20logo_med.png" alt="Speeduino" width="600" />
@@ -39,3 +43,8 @@ In addition the manual referenced above, Speeduino has a large and very vibrant 
 ## Contributors
 
 This project exists thanks to all the people who contribute, both in terms of code and testing provided. If you'd like to get involved, please have a read through [Contributing](contributing.md) and then jump on Discord to discuss things further
+
+
+## Custom branch notes
+
+See `CUSTOM_FEATURES_README.md` and `ARDUINO_IDE_TEST_README.md` for the added Flex-fuel and rotational-idle features and the recommended Mega 2560 build/test process.

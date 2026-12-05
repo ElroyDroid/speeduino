@@ -100,12 +100,14 @@ constexpr uint8_t FUEL2_MODE_MULTIPLY = 1U;
 constexpr uint8_t FUEL2_MODE_ADD      = 2U;
 constexpr uint8_t FUEL2_MODE_CONDITIONAL_SWITCH   = 3U;
 constexpr uint8_t FUEL2_MODE_INPUT_SWITCH = 4U;
+constexpr uint8_t FUEL2_MODE_FLEX_BLEND = 5U;
 
 constexpr uint8_t SPARK2_MODE_OFF      = 0U;
 constexpr uint8_t SPARK2_MODE_MULTIPLY = 1U;
 constexpr uint8_t SPARK2_MODE_ADD      = 2U;
 constexpr uint8_t SPARK2_MODE_CONDITIONAL_SWITCH   = 3U;
 constexpr uint8_t SPARK2_MODE_INPUT_SWITCH = 4U;
+constexpr uint8_t SPARK2_MODE_FLEX_BLEND = 5U;
 
 constexpr uint8_t FUEL2_CONDITION_RPM = 0U;
 constexpr uint8_t FUEL2_CONDITION_MAP = 1U;
@@ -885,7 +887,11 @@ Page 15 - second page for VVT and boost control.
 */
 struct config15 : public config_page_t {
   byte boostControlEnable : 1; 
-  byte unused15_1 : 7; //7bits unused
+  byte unused15_flexBlendEnable : 1; // Former custom opt-in bit; retained only to preserve page layout
+  byte flexAeColdHighRange : 1; // bit 2: E100 cold-AE table stored in 4% increments (0..1020%)
+  byte primeOnSync : 1; // bit 3: fire injector prime on first valid crank sync, not key-on
+  byte primePercentMode : 1; // bit 4: 4%-per-count, 100%=100%VE rest fuel quantity
+  byte unused15_2 : 3; // bits 5..7 reserved; maintain EEPROM layout
   byte boostDCWhenDisabled;
   byte boostControlEnableThreshold; //if fixed value enable set threshold here.
   
@@ -921,6 +927,105 @@ struct config15 : public config_page_t {
   byte rollingProtCutPercent[4];
   
   //Bytes 106-255
-  byte Unused15_106_255[150];
+  // Flex-fuel E100 endpoint tables. Primary Speeduino tables are the E0 endpoint.
+  // Values are blended continuously using actual ethanol percentage (0-100%).
+  // X-axis bins are shared with the primary tables so both endpoints line up exactly.
+  byte flexWueValues[10];       // 106-115: E100 WUE %, shares WUE CLT bins
+  byte flexAsePct[4];           // 116-119: E100 ASE enrichment %, shares ASE CLT bins
+  byte flexCrankingValues[4];   // 120-123: E100 cranking enrichment %, shares cranking CLT bins
+  byte flexPrimePulse[4];       // 124-127: E100 priming pulse, shares prime CLT bins
+  byte flexAseCount[4];         // 128-131: E100 ASE duration, shares ASE CLT bins
+  // Rotational idle / overheat air-pump protection (bytes 132-141)
+  byte rotationalIdleMode : 2;       // 0=off, 1=CLT, 2=switch, 3=CLT OR switch
+  byte rotationalIdlePolarity : 1;   // 0=ground/LOW active, 1=HIGH active
+  byte rotationalIdlePullup : 1;
+  byte overheatAirPumpEnabled : 1;
+  byte rotationalIdleCutFuel : 1;    // 0=spark only, 1=fuel + spark
+  byte unused15_132 : 2;
+  byte rotationalIdlePin : 6;
+  byte unused15_133 : 2;
+  byte rotationalIdleMinCLT;          // temperature + 40 offset
+  byte rotationalIdleMaxTPS;          // 0.5% units
+  byte rotationalIdleMaxRPMdiv100;    // normal RI End RPM / governing target
+  byte rotationalIdleCutPercent;      // legacy normal-RI fixed cut; retained for EEPROM layout compatibility
+  byte overheatAirPumpCLT;            // temperature + 40 offset
+  byte overheatAirPumpIAC;            // PWM duty %
+  byte overheatAirPumpCutPercent;     // legacy fixed-cut setting; retained for EEPROM compatibility
+  byte overheatAirPumpMinRPMdiv100;   // progressive cut starts above this RPM
+  // E100 acceleration-enrichment endpoint tables. These are complete secondary
+  // AE curves, not multipliers. The currently selected TPS/MAP AE mode chooses
+  // the matching primary and E100 curves, then blends their looked-up values.
+  byte flexTaeRates[4];         // 142-145: E100 TPSdot AE rates, shares TPSdot bins
+  byte flexMaeRates[4];         // 146-149: E100 MAPdot AE rates, shares MAPdot bins
+  // Flex cold-AE correction curve. Unlike the primary Speeduino cold-AE setting,
+  // this is a true CLT curve. At E0 the existing primary cold-AE taper is used;
+  // ethanol content blends that result toward this curve.
+  byte flexAeColdBins[4];        // 150-153: coolant temperature + 40 offset
+  byte flexAeColdPct[4];         // 154-157: correction %, when high-range OFF each count=1%; ON each count=4%
+  // Independent overheat rotational-idle engine protection (158-160).
+  // This can activate even when normal rotational idle is disabled.
+  byte overheatAirPumpHysteresis;      // 158: CLT hysteresis in degrees C
+  byte overheatAirPumpMaxTPS;          // 159: 0.5% units
+  byte overheatAirPumpMaxRPMdiv100;    // 160: full fuel+spark cut RPM / 100
+
+  // Normal rotational-idle PWM air override and transient ignition torque smoothing.
+  byte rotationalIdleIAC;              // 161: PWM idle-valve duty while normal rotational idle is active
+  byte transientIgnRetardEnabled : 1;   // 162 bit 0: retard timing on positive AE transient
+  byte unused15_162 : 7;
+  byte transientIgnMinRPMdiv100;        // 163: minimum RPM for transient retard
+  byte transientIgnDecay10ms;           // 164: decay time after TPS transient, in 10 ms units
+  byte transientIgnTpsBins[8];          // 165-172: TPSdot bins, 10 %/s units
+  byte transientIgnRetard[8];           // 173-180: ignition retard degrees
+  // Closed-loop PWM idle dashpot / follower (181-186).
+  // Adds temporary valve duty after the throttle closes, then tapers it away
+  // as RPM approaches the normal closed-loop idle target.
+  byte idleDashpotEnabled : 1;         // 181 bit 0
+  byte idleDashpotHoldAboveStart : 1;  // 181 bit 1: do not start time decay until RPM enters catch zone
+  byte idleDashpotAcCatch : 1;          // 181 bit 2: while Idle Up/A-C input active, add its duty again during dashpot catch
+  byte idleAcDutyFloor : 1;            // 181 bit 3: do not drop below OL base + A/C idle-up near idle
+  byte unused15_181 : 4;
+  byte idleDashpotAdder;             // 182: maximum additional PWM duty %
+  byte idleDashpotStartRPMdiv10;     // 183: full dashpot above target by RPM/10
+  byte idleDashpotEndRPMdiv10;       // 184: zero dashpot at target + RPM/10
+  byte idleDashpotDecay10ms;         // 185: maximum time decay, 10 ms units
+  byte idleDashpotMaxTPS;            // 186: activation TPS, 0.5% units
+
+  // Flex-content plausibility / high-load hold (187-191).
+  byte flexContentHoldEnabled : 1;   // 187 bit 0
+  byte unused15_187 : 7;
+  byte flexContentHoldTPS;           // 188: hold above TPS, 0.5% units
+  byte flexContentHoldRPMdiv100;     // 189: hold above RPM / 100
+  byte flexContentResume10ms;        // 190: resume delay after leaving hold region, 10 ms units
+  byte flexContentMaxDelta;          // 191: max accepted ethanol change per 1-second update; 0 = unlimited
+
+  // Flex Table 2 blend start points. Full points remain in the existing Table 2 settings.
+  byte fuel2FlexBlendStart;          // 192
+  byte spark2FlexBlendStart;         // 193
+
+  // OEM-style idle entry / anti-stall controls (194-199).
+  byte idleVssEntryEnabled : 1;           // 194 bit 0
+  byte idleStallSaverEnabled : 1;         // 194 bit 1
+  byte idleStallSaverSmoothRelease : 1;   // 194 bit 2: hold/decay rescue airflow instead of dropping it instantly
+  byte idleStallSaverHoldPreset : 2;      // 194 bits 3-4: 0/250/500/750 ms hold
+  byte idleStallSaverDecayPreset : 3;     // 194 bits 5-7: 250..2500 ms decay preset
+  byte idleVssEntryKph;              // 195: closed-loop idle allowed at/below this speed
+  byte idleStallSaverStartDiv10;     // 196: begin rescue this far below target, RPM/10
+  byte idleStallSaverFullDiv10;      // 197: full rescue this far below target, RPM/10
+  byte idleStallSaverDuty;           // 198: maximum rescue PWM duty %
+  byte idleStallSaverMaxTPS;         // 199: active at/below TPS, 0.5% units
+
+  // Rotational-idle governor tuning (200-205).
+  uint16_t rotationalIdleControlBandRPM; // 200-201: progressive cut band below End RPM, raw RPM
+  uint16_t rotationalIdleEntryRPM;       // 202-203: latch RI on at/below this RPM
+  uint16_t rotationalIdleExitRPM;        // 204-205: unlatch RI at/above this RPM
+  // Injector differential-pressure compensation (206-255).
+  // Designed to fit exactly in the 50 bytes previously unused on page 15.
+  byte injPressureFlowEnable : 1;      // 206 bit 0: sqrt(deltaP_ref/deltaP) fuel-flow correction
+  byte injPressureDeadTimeEnable : 1;  // 206 bit 1: pressure x voltage dead-time table
+  byte injPressureRefDbar : 6;         // 206 bits 2-7: reference differential pressure in 0.1 bar (0-6.3 bar)
+  byte injRatedFlowDiv25;              // 207: injector flow at reference pressure, 25 cc/min units
+  byte injDeadTimePressureBins[6];     // 208-213: differential pressure, 0.1 bar
+  byte injDeadTimeVoltageBins[6];      // 214-219: battery voltage, 0.1 V
+  byte injDeadTimeTable[36];           // 220-255: 6x6 table, 0.01 ms (10 us) units
 
 } __attribute__((packed,aligned(__alignof__(uint16_t)))); //The 32 bit systems require all structs to be fully packed, aligned to their largest member type 

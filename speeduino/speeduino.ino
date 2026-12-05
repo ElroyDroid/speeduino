@@ -1,3 +1,7 @@
+#include "flex_afr.h"
+#include "fuel_film.h"
+#include "map_prediction.h"
+// Custom build v26: PWM closed-loop idle dashpot/follower test.
 /*
 Speeduino - Simple engine management for the Arduino Mega 2560 platform
 Copyright (C) Josh Stewart
@@ -82,7 +86,7 @@ void setup(void)
  */
 static inline uint8_t getVE1(void)
 {
-  currentStatus.fuelLoad = getLoad(configPage2.fuelAlgorithm, currentStatus);
+  currentStatus.fuelLoad = configPage2.fuelAlgorithm==LOAD_SOURCE_MAP ? predictionFuelMap(currentStatus) : getLoad(configPage2.fuelAlgorithm, currentStatus);
   return get3DTableValue(&fuelTable, currentStatus.fuelLoad, currentStatus.RPM); //Perform lookup into fuel map for RPM vs MAP value
 }
 
@@ -94,7 +98,17 @@ static inline uint8_t getVE1(void)
 static inline int8_t getAdvance1(void)
 {
   currentStatus.ignLoad = getLoad(configPage2.ignAlgorithm, currentStatus);
-  return correctionsIgn(IGNITION_ADVANCE_LARGE.toUser(get3DTableValue(&ignitionTable, currentStatus.ignLoad, currentStatus.RPM))); //As above, but for ignition advance
+  const int8_t tableAdvance = IGNITION_ADVANCE_LARGE.toUser(get3DTableValue(&ignitionTable, currentStatus.ignLoad, currentStatus.RPM));
+
+  // In Flex Blend mode both raw spark tables must be blended first, then all
+  // ignition corrections are applied once to the blended result. This avoids
+  // applying stateful corrections (knock, DFCO, transient retard etc.) twice.
+  if ((configPage2.flexEnabled == 1U) && (configPage10.spark2Mode == SPARK2_MODE_FLEX_BLEND))
+  {
+    return tableAdvance;
+  }
+
+  return correctionsIgn(tableAdvance);
 }
 
 static inline bool haveSwitchedToBatteryPower(uint8_t originalBatteryVoltage, const statuses &current)
@@ -188,6 +202,10 @@ BEGIN_LTO_ALWAYS_INLINE(void) loop(void)
     if ( currentStatus.decoder.isEngineRunning(micros()) )
     {
       currentStatus.setRpm(currentStatus.decoder.getRPM());
+      if (currentStatus.RPM > 0)
+      {
+        fuelPumpOn();
+      }
     }
     else
     {
@@ -203,6 +221,7 @@ BEGIN_LTO_ALWAYS_INLINE(void) loop(void)
       currentStatus.rpmDOT = 0;
       initialiseCorrections();
       ignitionCount = 0;
+      stopPumpPriming(currentStatus, configPage2); //Turn off the fuel pump, but only if the priming is complete
       if (configPage6.iacPWMrun == false) { disableIdle(); } //Turn off the idle PWM
       currentStatus.wueIsActive = false; //Same as above except for WUE
       currentStatus.rotationStatus = EngineRotationStatus::Stopped;
@@ -217,9 +236,6 @@ BEGIN_LTO_ALWAYS_INLINE(void) loop(void)
       }
       if(configPage4.ignBypassEnabled > 0) { digitalWrite(pinNumbers.pinIgnBypass, LOW); } //Reset the ignition bypass ready for next crank attempt
     }
-
-    fuelPumpControl(currentStatus, configPage2);
-
     //***Perform sensor reads***
     //-----------------------------------------------------------------------------------------------------
     readPolledSensors(currentStatus.LOOP_TIMER);
@@ -235,8 +251,6 @@ BEGIN_LTO_ALWAYS_INLINE(void) loop(void)
     {
       //VVT may eventually need to be synced with the cam readings (ie run once per cam rev) but for now run at 30Hz
       vvtControl(currentStatus, configPage4, configPage6, configPage10);
-      //Water methanol injection
-      wmiControl(currentStatus, configPage10);
       
       #if defined(NATIVE_CAN_AVAILABLE)
       sendCANBroadcast(30);
@@ -270,6 +284,8 @@ BEGIN_LTO_ALWAYS_INLINE(void) loop(void)
     }
     if(BIT_CHECK(currentStatus.LOOP_TIMER, BIT_TIMER_10HZ)) //10 hertz
     {
+      const uint16_t availableRam = freeRam();
+      if (availableRam < minObservedFreeRam) minObservedFreeRam = availableRam;
       programmableIOControl(configPage13);
       
       // Air conditioning control
@@ -307,19 +323,7 @@ BEGIN_LTO_ALWAYS_INLINE(void) loop(void)
     {
       currentStatus.systemTemp = getSystemTemp();
 
-      if ( (configPage10.wmiEnabled > 0) && (configPage10.wmiIndicatorEnabled > 0) )
-      {
-        // water tank empty
-        if (currentStatus.wmiTankEmpty)
-        {
-          // flash with 1sec interval
-          digitalWrite(pinNumbers.pinWMIIndicator, !digitalRead(pinNumbers.pinWMIIndicator));
-        }
-        else
-        {
-          digitalWrite(pinNumbers.pinWMIIndicator, configPage10.wmiIndicatorPolarity ? HIGH : LOW);
-        } 
-      }
+
 
       #ifdef SD_LOGGING
         if(configPage13.onboard_log_file_rate == SD_LOGGER_RATE_1HZ) { writeSDLogEntry(); }
@@ -342,6 +346,7 @@ BEGIN_LTO_ALWAYS_INLINE(void) loop(void)
     }
 
     //VE and advance calculation were moved outside the sync/RPM check so that the fuel and ignition load value will be accurately shown when RPM=0
+    updateMapPrediction(currentStatus);
     currentStatus.VE1 = getVE1();
     currentStatus.VE = currentStatus.VE1; //Set the final VE value to be VE 1 as a default. This may be changed in the section below
 
@@ -353,6 +358,10 @@ BEGIN_LTO_ALWAYS_INLINE(void) loop(void)
 
     //Always check for sync
     //Main loop runs within this clause
+    static uint32_t crankPrimeHoldoffUntilUs = 0U;
+    static bool crankPrimeHoldoff = false;
+    // Do not cancel the pulse holdoff just because the RPM signal momentarily
+    // drops out during cranking; the pulse must finish before normal injection.
     if ((currentStatus.decoder.getStatus().syncStatus!=SyncStatus::None) && (currentStatus.RPM > 0))
     {
         //Check whether running or cranking
@@ -397,9 +406,25 @@ BEGIN_LTO_ALWAYS_INLINE(void) loop(void)
                                     configPage6,
                                     configPage10, 
                                     currentStatus);
-      currentStatus.stagingActive = pulse_widths.secondary!=0U;
+      currentStatus.stagingActive = false; // reserved legacy log bit
 
-      applyPwToInjectorChannels(pulse_widths, configPage2, configPage4, configPage6, configPage10, currentStatus);
+      // For sync-triggered prime, schedule the one-off shot before updating normal
+      // injector channels. Suppress normal scheduling until priming has finished.
+      if (configPage15.primeOnSync && !currentStatus.injPrimed &&
+          currentStatus.rotationStatus == EngineRotationStatus::Cranking &&
+          currentStatus.decoder.getStatus().syncStatus == SyncStatus::Full &&
+          currentStatus.initialisationComplete && currentStatus.TPS <= configPage4.floodClear) {
+        const uint16_t primeDurationUs = beginInjectorPriming(currentStatus, configPage4);
+        currentStatus.injPrimed = true;
+        crankPrimeHoldoff = (primeDurationUs != 0U);
+        crankPrimeHoldoffUntilUs = micros() + (uint32_t)primeDurationUs + 5000U;
+      }
+      if (crankPrimeHoldoff && ((int32_t)(micros() - crankPrimeHoldoffUntilUs) >= 0)) {
+        crankPrimeHoldoff = false;
+      }
+      if (!crankPrimeHoldoff) {
+        applyPwToInjectorChannels(pulse_widths, configPage2, configPage4, configPage6, configPage10, currentStatus);
+      }
       
       //***********************************************************************************************
       //| BEGIN IGNITION CALCULATIONS
@@ -417,16 +442,19 @@ BEGIN_LTO_ALWAYS_INLINE(void) loop(void)
       //This may potentially be called a number of times as we get closer and closer to the opening time
       
       currentStatus.schedulerCutState = calculateFuelIgnitionChannelCut(currentStatus, configPage2, configPage4, configPage6, configPage9);
+      currentStatus.schedulerCutState = applyRotationalIdleCut(currentStatus.schedulerCutState, currentStatus, configPage2, configPage15, rotationalIdleInputPin);
+      if (currentStatus.schedulerCutState.status!=SchedulerCutStatus::None) resetFuelFilm();
       if (currentStatus.schedulerCutState.status==SchedulerCutStatus::None)
       {
         currentStatus.engineProtect.reset();
       }
       
-      currentStatus.injAngle = setFuelChannelSchedules(currentStatus);
+      if (!crankPrimeHoldoff) { currentStatus.injAngle = setFuelChannelSchedules(currentStatus); }
     
       setIgnitionChannels(currentStatus, configPage4, currentStatus.decoder.getCrankAngle());
 
     } //Has sync and RPM
+    else { resetFuelFilm(); }
     matchResetControlToEngineState(currentStatus);
     pulsedCommandController(currentStatus, configPage13);
     onPowerSourceSwitch(originalBatteryVoltage, currentStatus, configPage2, configPage6);

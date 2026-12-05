@@ -1,0 +1,5 @@
+PASS: host interpolation, axes, missing cells, bounded lead, expiry.
+PASS: static INI page sizes, dwell offset, firmware signatures, EEPROM region declaration and log offsets.
+PASS: synthetic offline log, DFCO rejection, 1 populated cell and correct orientation.
+PASS: retained fuel film and Echo profile standalone host tests.
+NOT RUN: full AVR compilation, full firmware test suite, TunerStudio/EEPROM hardware tests, engine tests, memory benchmarks.

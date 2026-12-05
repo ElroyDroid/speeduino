@@ -64,6 +64,8 @@ static constexpr uint16_t TS_CMD_STM32_BOOTLOADER = 12801;
 
 static constexpr uint16_t TS_CMD_SD_FORMAT  = 13057;
 
+static constexpr uint16_t TS_CMD_FUEL_PUMP_REPRIME = 39424U; // 0x9A00, manual pump prime (engine stopped)
+
 static constexpr uint16_t TS_CMD_VSS_60KMH  = 39168U; //0x99x00
 static constexpr uint16_t TS_CMD_VSS_RATIO1 = 39169U;
 static constexpr uint16_t TS_CMD_VSS_RATIO2 = 39170U;

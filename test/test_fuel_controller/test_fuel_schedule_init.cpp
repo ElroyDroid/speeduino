@@ -240,8 +240,8 @@ static void run_1_cylinder_4stroke_tests(void)
 {
   RUN_TEST_P(cylinder1_stroke4_seq_nostage);
   RUN_TEST_P(cylinder1_stroke4_semiseq_nostage);
-  RUN_TEST_P(cylinder1_stroke4_seq_staged);
-  RUN_TEST_P(cylinder1_stroke4_semiseq_staged);
+
+
 }
 
 static void assert_1channel_0stage_over360(int assertLineNum, const init_context_t &context)
@@ -325,8 +325,8 @@ static void run_1_cylinder_2stroke_tests(void)
 {
   RUN_TEST_P(cylinder1_stroke2_seq_nostage);
   RUN_TEST_P(cylinder1_stroke2_semiseq_nostage);
-  RUN_TEST_P(cylinder1_stroke2_seq_staged);
-  RUN_TEST_P(cylinder1_stroke2_semiseq_staged);
+
+
 }
 
 static init_context_t setup2_cylinder_4stroke(void)
@@ -432,8 +432,8 @@ static void run_2_cylinder_4stroke_tests(void)
 {
   RUN_TEST_P(cylinder2_stroke4_seq_nostage);
   RUN_TEST_P(cylinder2_stroke4_semiseq_nostage);
-  RUN_TEST_P(cylinder2_stroke4_seq_staged);
-  RUN_TEST_P(cylinder2_stroke4_semiseq_staged);
+
+
 }
 
 static init_context_t setup_2_cylinder_2stroke(void)
@@ -518,8 +518,8 @@ static void run_2_cylinder_2stroke_tests(void)
 {
   RUN_TEST_P(cylinder2_stroke2_seq_nostage);
   RUN_TEST_P(cylinder2_stroke2_semiseq_nostage);
-  RUN_TEST_P(cylinder2_stroke2_seq_staged);
-  RUN_TEST_P(cylinder2_stroke2_semiseq_staged);
+
+
 }
 
 static init_context_t setup_3_cylinder_4stroke(void)
@@ -674,9 +674,9 @@ static void run_3_cylinder_4stroke_tests(void)
   RUN_TEST_P(cylinder3_stroke4_seq_nostage);
   RUN_TEST_P(cylinder3_stroke4_semiseq_nostage_tb);
   RUN_TEST_P(cylinder3_stroke4_semiseq_nostage_port);
-  RUN_TEST_P(cylinder3_stroke4_seq_staged);
-  RUN_TEST_P(cylinder3_stroke4_semiseq_staged_tb);
-  RUN_TEST_P(cylinder3_stroke4_semiseq_staged_port);
+
+
+
 }
 
 static init_context_t setup_3_cylinder_2stroke(void)
@@ -812,9 +812,9 @@ static void run_3_cylinder_2stroke_tests(void)
   RUN_TEST_P(cylinder3_stroke2_seq_nostage);
   RUN_TEST_P(cylinder3_stroke2_semiseq_nostage_tb);
   RUN_TEST_P(cylinder3_stroke2_semiseq_nostage_port);
-  RUN_TEST_P(cylinder3_stroke2_seq_staged);
-  RUN_TEST_P(cylinder3_stroke2_semiseq_staged_tb);
-  RUN_TEST_P(cylinder3_stroke2_semiseq_staged_port);
+
+
+
 }
 
 static init_context_t setup_4_cylinder_4stroke(void)
@@ -954,10 +954,10 @@ static void run_4_cylinder_4stroke_tests(void)
   RUN_TEST_P(cylinder4_stroke4_paired_nostage);
   RUN_TEST_P(cylinder4_stroke4_semiseq_pair1324_nostage);
   RUN_TEST_P(cylinder4_stroke4_semiseq_pair1423_nostage);
-  RUN_TEST_P(cylinder4_stroke4_seq_staged);
-  RUN_TEST_P(cylinder4_stroke4_paired_staged);
-  RUN_TEST_P(cylinder4_stroke4_semiseq_pair1324_staged);
-  RUN_TEST_P(cylinder4_stroke4_semiseq_pair1423_staged);
+
+
+
+
 }
 
 static init_context_t setup_4_cylinder_2stroke(void)
@@ -1042,8 +1042,8 @@ void run_4_cylinder_2stroke_tests(void)
 {
   RUN_TEST_P(cylinder4_stroke2_seq_nostage);
   RUN_TEST_P(cylinder4_stroke2_semiseq_nostage);
-  RUN_TEST_P(cylinder4_stroke2_seq_staged);
-  RUN_TEST_P(cylinder4_stroke2_semiseq_staged);
+
+
 }
 
 static init_context_t setup_5_cylinder_4stroke(void)
@@ -1141,8 +1141,8 @@ static void run_5_cylinder_4stroke_tests(void)
 {
   RUN_TEST_P(cylinder5_stroke4_seq_nostage);
   RUN_TEST_P(cylinder5_stroke4_semiseq_nostage);
-  RUN_TEST_P(cylinder5_stroke4_seq_staged);
-  RUN_TEST_P(cylinder5_stroke4_semiseq_staged);
+
+
 }
 
 static init_context_t setup_6_cylinder_4stroke(void)
@@ -1224,8 +1224,8 @@ static void run_6_cylinder_4stroke_tests(void)
 {
   RUN_TEST_P(cylinder6_stroke4_seq_nostage);
   RUN_TEST_P(cylinder6_stroke4_semiseq_nostage);
-  RUN_TEST_P(cylinder6_stroke4_seq_staged);
-  RUN_TEST_P(cylinder6_stroke4_semiseq_staged);
+
+
 }
 
 static init_context_t setup_8_cylinder_4stroke(void)

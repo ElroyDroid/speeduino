@@ -452,6 +452,194 @@ statuses::scheduler_cut_t maskUnusedChannels(statuses::scheduler_cut_t cutState,
   return cutState;
 }
 
+
+static bool rotationalIdleSwitchActive(const config15 &page15, uint8_t switchPin)
+{
+  if ((page15.rotationalIdleMode < 2U) || (switchPin == NOT_A_PIN)) { return false; }
+  const bool high = digitalRead(switchPin) != 0;
+  return page15.rotationalIdlePolarity ? high : !high;
+}
+
+static uint8_t clampRotCut(uint8_t pct) { return (pct > 75U) ? 75U : pct; }
+
+// Haltech-style normal rotational-idle governor:
+// - CLT/switch/TPS make the feature eligible; an RPM entry/exit latch prevents
+//   rotational idle from holding the idle valve open during normal overrun
+// - the configured idle valve duty remains fixed while the function is active
+// - the configured RPM is an End RPM / governing target
+// - cylinder cuts progressively increase over the configured Control Band before End RPM
+// - at/above End RPM all configured cylinders are cut until RPM falls again
+//
+// The control band is stored directly in RPM. A zero/uninitialised value
+// safely falls back to 200 RPM so old tunes cannot disable the governor ramp.
+static uint8_t calcNormalRotIdleChannelsToCut(const statuses &current, const config15 &page15, uint8_t outputs)
+{
+  if (outputs == 0U) { return 0U; }
+
+  const uint16_t endRPM = RPM_COARSE.toUser(page15.rotationalIdleMaxRPMdiv100);
+  if (endRPM == 0U) { return 0U; }
+
+  const uint16_t controlBandRPM = (page15.rotationalIdleControlBandRPM == 0U)
+    ? 200U
+    : page15.rotationalIdleControlBandRPM;
+  const uint16_t startRPM = (endRPM > controlBandRPM) ? (endRPM - controlBandRPM) : 0U;
+
+  if (current.RPM <= startRPM) { return 0U; }
+  if (current.RPM >= endRPM) { return outputs; }
+
+  const uint16_t rampSpan = endRPM - startRPM;
+  const uint16_t intoRamp = current.RPM - startRPM;
+
+  // Floor division deliberately gives an initial no-cut zone at the bottom of
+  // the ramp. With a 200 RPM control band, 4 sequential outputs and a 1200 RPM
+  // End RPM this produces 1000-1049: 0 cuts, 1050-1099: 1,
+  // 1100-1149: 2, 1150-1199: 3,
+  // and >=1200: all 4. This makes End RPM act like an RPM governor rather than
+  // an enable/disable threshold.
+  uint8_t channels = (uint8_t)(((uint32_t)intoRamp * outputs) / rampSpan);
+  if (channels >= outputs) { channels = outputs - 1U; }
+  return channels;
+}
+
+statuses::scheduler_cut_t applyRotationalIdleCut(statuses::scheduler_cut_t cutState, const statuses &current, const config2 &page2, const config15 &page15, uint8_t switchPin)
+{
+  (void)page2; // Retained in the API for compatibility; scheduler output counts drive the cut pattern.
+  // Never compete with an existing limiter/protection cut.
+  if (cutState.status != SchedulerCutStatus::None || current.rotationStatus != EngineRotationStatus::Running || current.launchingHard || current.flatShiftingHard) { return cutState; }
+
+  const bool cltActive = (current.coolant >= temperatureRemoveOffset(page15.rotationalIdleMinCLT));
+  const bool swActive = rotationalIdleSwitchActive(page15, switchPin);
+  bool active = false;
+  switch (page15.rotationalIdleMode) {
+    case 1: active = cltActive; break;
+    case 2: active = swActive; break;
+    case 3: active = cltActive || swActive; break;
+    default: break;
+  }
+  // CLT/switch/TPS make rotational idle eligible. A separate RPM latch then
+  // prevents RI from activating during normal closed-throttle deceleration at
+  // higher RPM. Once entered, hysteresis keeps it active until Exit RPM.
+  const bool normalRiEligible = active && (current.TPS <= page15.rotationalIdleMaxTPS);
+  static bool normalRiRpmLatched = false;
+
+  const uint16_t endRPM = RPM_COARSE.toUser(page15.rotationalIdleMaxRPMdiv100);
+  const uint16_t entryRPM = (page15.rotationalIdleEntryRPM != 0U)
+    ? page15.rotationalIdleEntryRPM
+    : (uint16_t)(endRPM + 300U);
+  uint16_t exitRPM = (page15.rotationalIdleExitRPM != 0U)
+    ? page15.rotationalIdleExitRPM
+    : (uint16_t)(entryRPM + 200U);
+  if (exitRPM <= entryRPM) { exitRPM = entryRPM + 100U; }
+
+  if (!normalRiEligible || current.rotationStatus != EngineRotationStatus::Running)
+  {
+    normalRiRpmLatched = false;
+  }
+  else if (!normalRiRpmLatched && current.RPM <= entryRPM)
+  {
+    normalRiRpmLatched = true;
+  }
+  else if (normalRiRpmLatched && current.RPM >= exitRPM)
+  {
+    normalRiRpmLatched = false;
+  }
+
+  active = normalRiEligible && normalRiRpmLatched;
+
+  // Independent overheat rotational-idle protection. This deliberately does not
+  // depend on rotationalIdleMode, so engine protection remains available when
+  // the normal idle feature is Off. Hysteresis prevents rapid on/off cycling.
+  static bool overheatLatched = false;
+  const int16_t overheatOnCLT = temperatureRemoveOffset(page15.overheatAirPumpCLT);
+  const int16_t overheatOffCLT = overheatOnCLT - page15.overheatAirPumpHysteresis;
+  if (!page15.overheatAirPumpEnabled) { overheatLatched = false; }
+  else if (!overheatLatched && current.coolant >= overheatOnCLT) { overheatLatched = true; }
+  else if (overheatLatched && current.coolant <= overheatOffCLT) { overheatLatched = false; }
+
+  // Overheat rotational-idle protection stays active for the whole low-TPS
+  // overheat condition. RPM no longer disables protection above a ceiling;
+  // instead RPM determines cut severity below.
+  const bool overheat = overheatLatched &&
+    (current.TPS <= page15.overheatAirPumpMaxTPS);
+
+  if (!active && !overheat) { return cutState; }
+
+  // Rotate across the scheduler outputs that are actually configured, not the
+  // nominal cylinder count. This is important for wasted-spark / paired-output
+  // configurations where cylinder count and physical scheduler channels differ.
+  const bool cutFuel = overheat || page15.rotationalIdleCutFuel;
+  const uint8_t ignOutputs = current.maxIgnOutputs;
+  const uint8_t fuelOutputs = current.injOutputs.getTotalInjectors();
+  const uint8_t outputs = cutFuel ? (std::min)(ignOutputs, fuelOutputs) : ignOutputs;
+  if (outputs == 0U) { return cutState; }
+
+  uint8_t channelsToCut = 0U;
+
+  if (overheat)
+  {
+    // Overheat protection is now an RPM governor / air-pump strategy:
+    //   <= Start RPM: no cylinder cut
+    //   Start..Full-cut RPM: progressively rotate fuel+spark cuts
+    //   >= Full-cut RPM: cut all fuel and spark until RPM falls again
+    //
+    // Exceeding the configured upper RPM can therefore never make protection
+    // disappear. The legacy fixed cut-percent byte remains only for tune/EEPROM
+    // compatibility and is not used by this strategy.
+    const uint16_t startRPM = RPM_COARSE.toUser(page15.overheatAirPumpMinRPMdiv100);
+    uint16_t fullCutRPM = RPM_COARSE.toUser(page15.overheatAirPumpMaxRPMdiv100);
+
+    // Fail safe if Start/Full-cut RPM are misconfigured.
+    if (fullCutRPM <= startRPM) { fullCutRPM = startRPM + 100U; }
+
+    if (current.RPM <= startRPM)
+    {
+      channelsToCut = 0U;
+    }
+    else if (current.RPM >= fullCutRPM)
+    {
+      channelsToCut = outputs;
+    }
+    else
+    {
+      const uint16_t rampSpan = fullCutRPM - startRPM;
+      const uint16_t intoRamp = current.RPM - startRPM;
+      channelsToCut = (uint8_t)(((uint32_t)intoRamp * outputs) / rampSpan);
+      if (channelsToCut >= outputs) { channelsToCut = outputs - 1U; }
+    }
+
+    if (channelsToCut == 0U && !active) { return cutState; }
+  }
+  else
+  {
+    channelsToCut = calcNormalRotIdleChannelsToCut(current, page15, outputs);
+    if (channelsToCut == 0U) { return cutState; }
+  }
+
+  const bool fullNormalRotIdleCut = active && !overheat && (channelsToCut >= outputs);
+  const bool fullOverheatCut = overheat && (channelsToCut >= outputs);
+  if (fullNormalRotIdleCut || fullOverheatCut)
+  {
+    cutState.status = SchedulerCutStatus::Full;
+    cutState.ignitionChannels = 0U;
+
+    // Overheat protection always cuts fuel with spark to avoid intentionally
+    // sending raw fuel into a hot catalyst/exhaust. Normal RI retains its
+    // user-selected spark-only or fuel+spark method.
+    if (cutFuel || fullOverheatCut) { cutState.fuelChannels = 0U; }
+    return maskUnusedChannels(cutState, current);
+  }
+
+  cutState.status = SchedulerCutStatus::Rolling;
+  const uint8_t first = (uint8_t)(ignitionCount % outputs);
+  for (uint8_t i=0; i<channelsToCut; i++) {
+    const uint8_t ch = (uint8_t)((first + i) % outputs);
+    BIT_CLEAR(cutState.ignitionChannels, ch);
+    // Overheat mode always cuts fuel as well: never intentionally send raw fuel into a hot catalyst/exhaust.
+    if (cutFuel) { BIT_CLEAR(cutState.fuelChannels, ch); }
+  }
+  return maskUnusedChannels(cutState, current);
+}
+
 BEGIN_LTO_ALWAYS_INLINE(statuses::scheduler_cut_t) calculateFuelIgnitionChannelCut(const statuses &current, const config2 &page2, const config4 &page4, const config6 &page6, const config9 &page9)
 {
   statuses::scheduler_cut_t cutState = CUT_NONE;

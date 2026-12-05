@@ -950,7 +950,12 @@ uint8_t getAnalogKnock(void)
   return (uint8_t)fastMap10Bit(readAnalogSensor(pinKnock), 0U, 255U);
 }
 
+#if defined(CORE_AVR)
+static volatile uint8_t *flex_pin_port = nullptr;
+static uint8_t flex_pin_mask = 0U;
+#else
 static boardInputPin_t flex_pin;
+#endif
 
 /*
  * The interrupt function for reading the flex sensor frequency and pulse width
@@ -958,7 +963,11 @@ static boardInputPin_t flex_pin;
  */
 void flexPulse(void)
 {
+  #if defined(CORE_AVR)
+  if((flex_pin_port != nullptr) && ((*flex_pin_port & flex_pin_mask) != 0U))
+#else
   if(flex_pin.isPinHigh())
+#endif
   {
     uint16_t tempPW = clamp(timeElapsed(micros(), flexStartTime), (uint32_t)0U, (uint32_t)UINT16_MAX); //Calculate the pulse width
     flexPulseWidth = LOW_PASS_FILTER(tempPW, configPage4.FILTER_FLEX, flexPulseWidth);
@@ -979,7 +988,13 @@ void __attribute__((optimize("Os"))) initialiseFlexSensor(config2 &page2, status
   {
     // Standard GM / Continental flex sensor requires pullup, but this should be onboard.
     // The internal pullup will not work (Requires ~3.3k)!
+#if defined(CORE_AVR)
+    pinMode(pin, INPUT); // 202501.7-style Flex input setup
+    flex_pin_port = portInputRegister(digitalPinToPort(pin));
+    flex_pin_mask = digitalPinToBitMask(pin);
+#else
     flex_pin.setPin(pin, INPUT);
+#endif
 
     attachInterrupt(digitalPinToInterrupt(pinNumbers.pinFlex), flexPulse, CHANGE); 
   }  

@@ -4,6 +4,8 @@
 #include "pages.h"
 #include "sensors.h"
 #include "fake_storage.h"
+#include "flex_afr.h"
+#include "map_prediction.h"
 
 constexpr char WRITE_MARKER = 'X';
 constexpr char BUFFER_MARKER = 'A';
@@ -43,8 +45,17 @@ static void test_loadAllPages(void)
     setStorageAPI(getOneByteStorageApi(8192, 8192, BUFFER_MARKER));
     loadAllPages();
     for (uint8_t page = MIN_PAGE_NUM; page<MAX_PAGE_NUM; ++page) {
-        assert_page(page, BUFFER_MARKER);
+        if (page != flexAfrMapPage && page != wmiMapPage) assert_page(page, BUFFER_MARKER);
     }
+    TEST_ASSERT_EQUAL(0,mapPrediction.mode);
+    TEST_ASSERT_EQUAL(0,mapPrediction.values[0]);
+    TEST_ASSERT_EQUAL(8,mapPrediction.rpm[0]);
+    TEST_ASSERT_EQUAL(BUFFER_MARKER,getPageValue(wmiMapPage,160U));
+    TEST_ASSERT_EQUAL(FLEX_AFR_MAGIC, flexAfrPage.magic);
+    TEST_ASSERT_EQUAL(0, flexAfrPage.flags);
+    TEST_ASSERT_EQUAL(0, flexAfrPage.chargeBiasEnabled);
+    TEST_ASSERT_EQUAL(100, flexAfrPage.warmFuelPercent[0]);
+    TEST_ASSERT_EQUAL(0, flexAfrPage.chargeBias[0]);
 }
 
 

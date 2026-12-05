@@ -43,12 +43,9 @@ extern struct table3d16RpmLoad fuelTable2; //16x16 fuel map
 extern struct table3d16RpmLoad ignitionTable; //16x16 ignition map
 extern struct table3d16RpmLoad ignitionTable2; //16x16 ignition map
 extern struct table3d16RpmLoad afrTable; //16x16 afr target map
-extern struct table3d8RpmLoad stagingTable; //8x8 fuel staging table
 extern struct table3d8RpmLoad boostTable; //8x8 boost map
 extern struct table3d8RpmLoad boostTableLookupDuty; //8x8 boost map
 extern struct table3d8RpmLoad vvtTable; //8x8 vvt map
-extern struct table3d8RpmLoad vvt2Table; //8x8 vvt map
-extern struct table3d8RpmLoad wmiTable; //8x8 wmi map
 
 using trimTable3d = table3d6RpmLoad; 
 
@@ -66,6 +63,7 @@ extern volatile uint32_t runSecsX10;  /**< Counter of seconds since cranking com
 extern volatile uint32_t seclx10;     /**< Counter of seconds since powered commenced (similar to secl) but in increments of 0.1 seconds */
 
 extern pinNumbers_t pinNumbers;
+extern uint8_t rotationalIdleInputPin;
 
 extern struct statuses currentStatus; //The global status object
 extern struct config2 configPage2;

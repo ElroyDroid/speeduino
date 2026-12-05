@@ -1,11 +1,12 @@
 #pragma once
 
-#include "config_pages.h"
-#include "statuses.h"
-#include "src/pins/pinNumbers_t.h"
+#include "../../../config_pages.h"
+#include "../../../statuses.h"
 
-void initialiseFuelPump(const statuses &current, const config2 &page2, const pinNumbers_t &pins);
-
-void fuelPumpControl(const statuses &current, const config2 &page2);
+void initialiseFuelPump(const statuses &current, const config2 &page2, uint8_t pumpPin);
 
 void startPumpPriming(const statuses &current, const config2 &page2);
+void stopPumpPriming(const statuses &current, const config2 &page2);
+
+void fuelPumpOn(void);
+void fuelPumpOff(void);

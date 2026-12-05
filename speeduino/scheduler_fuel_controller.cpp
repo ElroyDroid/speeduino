@@ -165,7 +165,31 @@ TESTABLE_INLINE_STATIC uint16_t lookupInjectorAngle(const statuses &current)
 {
   uint16_t injAngle = table2D_getValue(&injectorAngleTable, current.RPMdiv100);
   // Do not combine (std::min)() & table2D_getValue() - if (std::min)() is a macro, we could call table2D_getValue twice
-  return (std::min)(uint16_t(CRANK_ANGLE_MAX_INJ), injAngle);
+  injAngle = (std::min)(uint16_t(CRANK_ANGLE_MAX_INJ), injAngle);
+
+  // V30.4: Keep end-of-injection timing referenced to the intake cam when
+  // closed-loop VVT fuel-timing compensation is enabled. VVT angle is stored
+  // internally in 0.5 crank-degree units, so convert to whole crank degrees
+  // before applying it to the integer-degree injector angle table. Positive
+  // cam advance means injection must end earlier by the same amount.
+  //
+  // Use measured cam angle rather than target angle so transient VVT movement
+  // is followed correctly. If the VVT angle is invalid, fall back to the base
+  // injector timing table rather than applying an unsafe correction.
+  if (configPage6.vvtEnabled &&
+      (configPage6.vvtMode == VVT_MODE_CLOSED_LOOP) &&
+      configPage6.vvtCLAlterFuelTiming &&
+      !current.vvt1.angleError)
+  {
+    const int16_t vvtCrankDegrees = current.vvt1.angle / 2;
+    if (vvtCrankDegrees != 0)
+    {
+      const int16_t adjustedAngle = (int16_t)injAngle - vvtCrankDegrees;
+      injAngle = (uint16_t)normalize((int16_t)0, (int16_t)CRANK_ANGLE_MAX_INJ, adjustedAngle);
+    }
+  }
+
+  return injAngle;
 }
 
 TESTABLE_INLINE_STATIC uint16_t updatePwAngleCache(uint16_t pw, injectorAngleCalcCache *pCache) {
@@ -505,44 +529,68 @@ void __attribute__((optimize("Os"))) stopFuelSchedulers(void)
 }
 
 TESTABLE_CONSTEXPR table2D_u8_u8_4 PrimingPulseTable(&configPage2.primeBins, &configPage2.primePulse);
+TESTABLE_CONSTEXPR table2D_u8_u8_4 FlexPrimingPulseTable(&configPage2.primeBins, &configPage15.flexPrimePulse);
 
-/** Perform the injector priming pulses.
- * Set these to run at an arbitrary time in the future (100us).
- * The prime pulse value is in ms*10, so need to multiple by 100 to get to uS
+/** Schedule a one-shot injector prime. Returns total nominal pulse time in us.
+ * Legacy mode: existing 0.5-ms-per-count tables, key-on firing.
+ * VE-rest percentage mode: 4%-per-count tables (0..1020%), fired after crank sync.
+ * Note: this uses configured required-fuel at 100% VE; the factor of two is a
+ * calibration allowance for the custom Echo tune that stores half the normal
+ * required-fuel value. Review before using on another engine/tune.
  */
-void __attribute__((optimize("Os"))) beginInjectorPriming(const statuses &current, const config4 &page4)
+uint16_t __attribute__((optimize("Os"))) beginInjectorPriming(const statuses &current, const config4 &page4)
 {
-  uint16_t primingValue = (uint16_t)table2D_getValue(&PrimingPulseTable, temperatureAddOffset(current.coolant));
-  if( (primingValue > 0U) && (current.TPS <= page4.floodClear) )
-  {
-    constexpr uint32_t PRIMING_DELAY = 100U; // 100us
-    // The prime pulse value is in ms*2, so need to multiply by 500 to get to µS
-    constexpr uint16_t PULSE_TS_SCALE_FACTOR = 100U * 5U; 
-
-    primingValue = primingValue * PULSE_TS_SCALE_FACTOR; 
-    if ( current.injOutputs.getTotalInjectors() >= 1U ) { setSchedule(fuelSchedule1, PRIMING_DELAY, primingValue, false); }
-#if (INJ_CHANNELS >= 2)
-    if ( current.injOutputs.getTotalInjectors() >= 2U ) { setSchedule(fuelSchedule2, PRIMING_DELAY, primingValue, false); }
-#endif
-#if (INJ_CHANNELS >= 3)
-    if ( current.injOutputs.getTotalInjectors() >= 3U ) { setSchedule(fuelSchedule3, PRIMING_DELAY, primingValue, false); }
-#endif
-#if (INJ_CHANNELS >= 4)
-    if ( current.injOutputs.getTotalInjectors() >= 4U ) { setSchedule(fuelSchedule4, PRIMING_DELAY, primingValue, false); }
-#endif
-#if (INJ_CHANNELS >= 5)
-    if ( current.injOutputs.getTotalInjectors() >= 5U ) { setSchedule(fuelSchedule5, PRIMING_DELAY, primingValue, false); }
-#endif
-#if (INJ_CHANNELS >= 6)
-    if ( current.injOutputs.getTotalInjectors() >= 6U ) { setSchedule(fuelSchedule6, PRIMING_DELAY, primingValue, false); }
-#endif
-#if (INJ_CHANNELS >= 7)
-    if ( current.injOutputs.getTotalInjectors() >= 7U) { setSchedule(fuelSchedule7, PRIMING_DELAY, primingValue, false); }
-#endif
-#if (INJ_CHANNELS >= 8)
-    if ( current.injOutputs.getTotalInjectors() >= 8U ) { setSchedule(fuelSchedule8, PRIMING_DELAY, primingValue, false); }
-#endif
+  const uint8_t temp = temperatureAddOffset(current.coolant);
+  const uint16_t petrolPrime = table2D_getValue(&PrimingPulseTable, temp);
+  const uint16_t e100Prime = table2D_getValue(&FlexPrimingPulseTable, temp);
+  uint16_t prime = petrolPrime;
+  if (configPage2.flexEnabled != 0U) {
+    const uint8_t ethanol = (current.ethanolPct > 100U) ? 100U : current.ethanolPct;
+    const int32_t delta = (int32_t)e100Prime - (int32_t)petrolPrime;
+    prime = (uint16_t)((int32_t)petrolPrime + (delta * ethanol + ((delta >= 0) ? 50 : -50)) / 100);
   }
+  if ((prime == 0U) || (current.TPS > page4.floodClear)) { return 0U; }
+
+  uint32_t primeUs;
+  if (configPage15.primePercentMode) {
+    const uint32_t percent = (uint32_t)prime * 4U; // 0..1020% of VE100-at-rest fuel
+    // reqFuel uses 0.1-ms increments; compensate this vehicle's deliberate
+    // half-size Required Fuel calibration (review if changing that convention).
+    const uint32_t baseRestUs = (uint32_t)configPage2.reqFuel * 200U;
+    const uint32_t flexPct = configPage2.flexEnabled ? (uint32_t)current.flexCorrection : 100U;
+    // Applying flex-correction once provides E85 fuel mass; do not include
+    // cranking, WUE, ASE, VE2 or acceleration correction in the prime.
+    primeUs = ((baseRestUs * percent) / 100U) * flexPct / 100U;
+  } else {
+    primeUs = (uint32_t)prime * 500U; // Original 0.5ms/count interpretation
+  }
+  // Enforce the scheduler's 16-bit pulsewidth maximum, preventing wraparound.
+  const uint16_t pulseUs = (uint16_t)(std::min)(primeUs, (uint32_t)60000U);
+  if (pulseUs == 0U) { return 0U; }
+  constexpr uint32_t PRIMING_DELAY = 100U;
+  if (current.injOutputs.getTotalInjectors() >= 1U) { setSchedule(fuelSchedule1, PRIMING_DELAY, pulseUs, false); }
+#if INJ_CHANNELS >= 2
+  if (current.injOutputs.getTotalInjectors() >= 2U) { setSchedule(fuelSchedule2, PRIMING_DELAY, pulseUs, false); }
+#endif
+#if INJ_CHANNELS >= 3
+  if (current.injOutputs.getTotalInjectors() >= 3U) { setSchedule(fuelSchedule3, PRIMING_DELAY, pulseUs, false); }
+#endif
+#if INJ_CHANNELS >= 4
+  if (current.injOutputs.getTotalInjectors() >= 4U) { setSchedule(fuelSchedule4, PRIMING_DELAY, pulseUs, false); }
+#endif
+#if INJ_CHANNELS >= 5
+  if (current.injOutputs.getTotalInjectors() >= 5U) { setSchedule(fuelSchedule5, PRIMING_DELAY, pulseUs, false); }
+#endif
+#if INJ_CHANNELS >= 6
+  if (current.injOutputs.getTotalInjectors() >= 6U) { setSchedule(fuelSchedule6, PRIMING_DELAY, pulseUs, false); }
+#endif
+#if INJ_CHANNELS >= 7
+  if (current.injOutputs.getTotalInjectors() >= 7U) { setSchedule(fuelSchedule7, PRIMING_DELAY, pulseUs, false); }
+#endif
+#if INJ_CHANNELS >= 8
+  if (current.injOutputs.getTotalInjectors() >= 8U) { setSchedule(fuelSchedule8, PRIMING_DELAY, pulseUs, false); }
+#endif
+  return pulseUs;
 }
 
 void __attribute__((optimize("Os"))) closeAllInjectors(void)
@@ -743,30 +791,9 @@ TESTABLE_INLINE_STATIC __attribute__((optimize("Os"))) uint8_t calcNumPrimaryInj
   return clamp(primary, (uint8_t)1, (uint8_t)INJ_CHANNELS);
 }
 
-TESTABLE_STATIC __attribute__((optimize("Os"))) uint8_t calcNumSecondaryInjectors(uint16_t primary, const config2 &page2, const config10 &page10)
+TESTABLE_STATIC __attribute__((optimize("Os"))) uint8_t calcNumSecondaryInjectors(uint16_t, const config2 &, const config10 &)
 {
-  uint8_t spareInjectors = INJ_CHANNELS - primary;
-
-  uint16_t secondary = 0;
-  if ((page10.stagingEnabled) && (spareInjectors>0))
-  {
-    // We have at least as many spare injectors as there are primariies
-    // so we can have 1 secondary per primary.
-    if (spareInjectors>=primary)
-    {
-      secondary = primary;
-    }
-    else
-    {
-      // Not enough to mirror (1:1) primaries, so just use 1 as staging.
-      if (page2.nCylinders!=6)
-      {
-        secondary = 1;
-      }
-    }
-  }
-
-  return secondary;
+  return 0U;
 }
 
 TESTABLE_STATIC __attribute__((optimize("Os"))) num_injector_t calcNumInjectors(const statuses &current, const config2 &page2, const config10 &page10)
@@ -842,7 +869,7 @@ void __attribute__((optimize("Os"))) initialiseFuelSchedules(statuses &current, 
   configureFuelSchedules(current, page2, page4, page10);
 
   // Turn off staging if no secondary injectors
-  page10.stagingEnabled = page10.stagingEnabled && current.injOutputs.secondary>0;
+  page10.stagingEnabled = 0;
 }
 
 static inline bool isSwitchableConfig(const config2 &page2)

@@ -9,6 +9,8 @@ A full copy of the license may be found in the projects root directory
 
 #include "globals.h"
 #include "storage.h"
+#include "flex_afr.h"
+#include "map_prediction.h"
 #include "pages.h"
 #include "sensors.h"
 #include "preprocessor.h"
@@ -73,7 +75,7 @@ constexpr uint16_t EEPROM_CONFIG5_MAP    = 839;
 constexpr uint16_t EEPROM_CONFIG6_START  = 1127;
 constexpr uint16_t EEPROM_CONFIG7_MAP1   = 1257;
 constexpr uint16_t EEPROM_CONFIG7_MAP2   = 1339;
-constexpr uint16_t EEPROM_CONFIG7_MAP3   = 1421;
+// Echo v31.1: retired staging region 1421..1500 (80 bytes).
 constexpr uint16_t EEPROM_CONFIG8_MAP1   = 1503;
 constexpr uint16_t EEPROM_CONFIG8_MAP2   = 1553;
 constexpr uint16_t EEPROM_CONFIG8_MAP3   = 1603;
@@ -81,9 +83,18 @@ constexpr uint16_t EEPROM_CONFIG8_MAP4   = 1653;
 constexpr uint16_t EEPROM_CONFIG9_START  = 1710;
 constexpr uint16_t EEPROM_CONFIG10_START = 1902;
 constexpr uint16_t EEPROM_CONFIG11_MAP   = 2096;
-constexpr uint16_t EEPROM_CONFIG12_MAP   = 2387;
-constexpr uint16_t EEPROM_CONFIG12_MAP2  = 2469;
+// Echo v31.1: retired WMI region 2387..2466 and VVT2 region 2469..2548.
 constexpr uint16_t EEPROM_CONFIG12_MAP3  = 2551;
+constexpr uint16_t PRED_MAP_FIRST=2387U, PRED_MAP_SECOND=2469U, PRED_MAP_CRC=2473U, PRED_MAP_MARK=2475U;
+static_assert(PRED_MAP_FIRST+80U<=PRED_MAP_SECOND && PRED_MAP_SECOND+4U==PRED_MAP_CRC && PRED_MAP_MARK+2U<EEPROM_CONFIG12_MAP3,"prediction storage overlap");
+static uint16_t predictionCrc() {
+ const byte *p=reinterpret_cast<const byte*>(&mapPrediction); uint16_t crc=0xFFFFU;
+ for(uint8_t i=0;i<sizeof(mapPrediction);++i){crc^=(uint16_t)p[i]<<8U; for(uint8_t b=0;b<8;++b) crc=(crc&0x8000U)?(uint16_t)((crc<<1U)^0x1021U):(uint16_t)(crc<<1U);}
+ return crc;
+}
+static bool predictionMarkerValid(){return externalApi.read(PRED_MAP_MARK)==0x32U&&externalApi.read(PRED_MAP_MARK+1U)==0xB6U;}
+static uint16_t predictionStoredCrc(){return (uint16_t)externalApi.read(PRED_MAP_CRC)|((uint16_t)externalApi.read(PRED_MAP_CRC+1U)<<8U);}
+
 constexpr uint16_t EEPROM_CONFIG13_START = 2580;
 constexpr uint16_t EEPROM_CONFIG14_MAP   = 2710;
 //This is OUT OF ORDER as Page 8 was expanded to add fuel trim tables 5-8. The EEPROM for them is simply added here so as not to impact existing tunes
@@ -94,6 +105,41 @@ constexpr uint16_t EEPROM_CONFIG8_MAP8   = 3151;
 //Page 15 added after OUT OF ORDER page 8
 constexpr uint16_t EEPROM_CONFIG15_MAP   = 3199;
 constexpr uint16_t EEPROM_CONFIG15_START = 3281;
+constexpr uint16_t EEPROM_CONFIG16_START = EEPROM_CONFIG15_START + sizeof(config15); // follows existing page15
+// Page16 is exposed as 265 live bytes but stored as 192 packed 6-bit AFR
+// values + 9 control/temperature bytes = 201 EEPROM bytes.
+constexpr uint16_t FLEX_AFR_PACKED_LEN = 201U;
+static_assert(EEPROM_CONFIG16_START==3457U, "Unexpected v30.9 page16 location");
+static_assert(EEPROM_CONFIG16_START + FLEX_AFR_PACKED_LEN <= 3674U, "Page16 overlaps calibration EEPROM");
+// Dedicated four-injector Echo storage profile. Do not build for >4 channels.
+static_assert(INJ_CHANNELS == 4, "Echo v31 storage requires four injector channels");
+constexpr uint16_t ECHO_PAGE_FIRST = 2998U;
+constexpr uint16_t ECHO_PAGE_FIRST_LEN = 201U;
+constexpr uint16_t ECHO_PAGE_SECOND = 3686U;
+constexpr uint16_t ECHO_PAGE_CHARGE_END = 314U;
+constexpr uint16_t ECHO_PAGE_FILM = 3658U;
+static_assert(ECHO_PAGE_FILM+sizeof(flexAfrPageData)-ECHO_PAGE_CHARGE_END <= 3674U, "Film overlaps calibration CRC");
+constexpr uint16_t ECHO_PAGE_CRC = ECHO_PAGE_SECOND + ECHO_PAGE_CHARGE_END-ECHO_PAGE_FIRST_LEN;
+constexpr uint16_t ECHO_PAGE_MARKER = ECHO_PAGE_CRC+2U;
+static_assert(ECHO_PAGE_FIRST+ECHO_PAGE_FIRST_LEN == EEPROM_CONFIG15_MAP, "Echo page overlaps boost");
+static_assert(ECHO_PAGE_MARKER+2U <= EEPROM_LAST_BARO, "Echo page overlaps sensor calibration");
+constexpr uint8_t ECHO_MARKER_0 = 0x31U;
+constexpr uint8_t ECHO_MARKER_1 = 0xCAU;
+static uint16_t echoPageCrc() {
+  const byte *data = reinterpret_cast<const byte*>(&flexAfrPage);
+  uint16_t crc=0xFFFFU;
+  for (uint16_t i=0; i<sizeof(flexAfrPage); ++i) {
+    crc ^= (uint16_t)data[i]<<8U;
+    for (uint8_t b=0; b<8; ++b) crc = (crc & 0x8000U) ? (uint16_t)((crc<<1U)^0x1021U) : (uint16_t)(crc<<1U);
+  }
+  return crc;
+}
+static bool echoMarkerValid() {
+  return externalApi.read(ECHO_PAGE_MARKER)==ECHO_MARKER_0 && externalApi.read(ECHO_PAGE_MARKER+1U)==ECHO_MARKER_1;
+}
+static uint16_t echoPageStoredCrc() {
+  return (uint16_t)externalApi.read(ECHO_PAGE_CRC) | ((uint16_t)externalApi.read(ECHO_PAGE_CRC+1U)<<8U);
+}
 
 TESTABLE_INLINE_STATIC uint16_t getSensorCalibrationAddress(SensorCalibrationTable sensor, SensorCalibrationTableElement element) {
   constexpr uint16_t EEPROM_CALIBRATION_CLT_CRC = 3674;
@@ -173,7 +219,6 @@ TESTABLE_STATIC uint16_t getEntityStartAddress(page_iterator_t iter) {
     { &configPage6, EEPROM_CONFIG6_START },
     { &boostTable, EEPROM_CONFIG7_MAP1 }, 
     { &vvtTable, EEPROM_CONFIG7_MAP2 }, 
-    { &stagingTable, EEPROM_CONFIG7_MAP3 },
     { &trimTables[0], EEPROM_CONFIG8_MAP1 },
 #if INJ_CHANNELS >= 2
     { &trimTables[1], EEPROM_CONFIG8_MAP2 },
@@ -199,8 +244,6 @@ TESTABLE_STATIC uint16_t getEntityStartAddress(page_iterator_t iter) {
     { &configPage9, EEPROM_CONFIG9_START },
     { &configPage10, EEPROM_CONFIG10_START },
     { &fuelTable2, EEPROM_CONFIG11_MAP },
-    { &wmiTable, EEPROM_CONFIG12_MAP },
-    { &vvt2Table, EEPROM_CONFIG12_MAP2 },
     { &dwellTable, EEPROM_CONFIG12_MAP3 },
     { &configPage13, EEPROM_CONFIG13_START },
     { &ignitionTable2, EEPROM_CONFIG14_MAP },
@@ -283,6 +326,20 @@ static inline uint16_t writeTable(const TTable &table, uint16_t address, uint16_
 
 //  ================================= End write support ===============================
 
+static void decodeFlexAfrStorage() {
+  for (uint16_t i=0;i<256U;++i) {
+    const uint16_t bitPos = i*6U;
+    const uint16_t index = bitPos/8U;
+    const uint8_t shift = bitPos%8U;
+    uint16_t bits = externalApi.read(EEPROM_CONFIG16_START+index);
+    if (shift>2U) bits |= (uint16_t)externalApi.read(EEPROM_CONFIG16_START+index+1U)<<8U;
+    flexAfrPage.afr[i] = (uint8_t)(100U+((bits>>shift)&0x3FU));
+  }
+  for(uint8_t i=0;i<7U;++i) flexAfrPage.warmFuelPercent[i]=externalApi.read(EEPROM_CONFIG16_START+192U+i);
+  flexAfrPage.flags=externalApi.read(EEPROM_CONFIG16_START+199U);
+  flexAfrPage.magic=externalApi.read(EEPROM_CONFIG16_START+200U);
+}
+
 void savePage(uint8_t pageNum)
 {
   uint16_t writesRemaining = getStorageAPI().getMaxWriteBlockSize(currentStatus);
@@ -344,7 +401,6 @@ void savePage(uint8_t pageNum)
       -----------------------------------------------------*/
       writesRemaining = writeTable(boostTable, EEPROM_CONFIG7_MAP1, writesRemaining);
       writesRemaining = writeTable(vvtTable, EEPROM_CONFIG7_MAP2, writesRemaining);
-      writesRemaining = writeTable(stagingTable, EEPROM_CONFIG7_MAP3, writesRemaining);
       break;
 
     case seqFuelPage:
@@ -403,14 +459,30 @@ void savePage(uint8_t pageNum)
 
     case wmiMapPage:
       /*---------------------------------------------------
-      | WMI and Dwell tables (See storage.h for data layout) - Page 12
-      | 8x8 WMI table itself + the 8 values along each of the axis
-      | 8x8 VVT2 table + the 8 values along each of the axis
+      | Reserved former WMI/VVT2 regions and retained Dwell table - Page 12
+      | Former WMI table: reserved, no write
+      | Former VVT2 table: reserved, no write
       | 4x4 Dwell table itself + the 4 values along each of the axis
       -----------------------------------------------------*/
-      writesRemaining = writeTable(wmiTable, EEPROM_CONFIG12_MAP, writesRemaining);
-      writesRemaining = writeTable(vvt2Table, EEPROM_CONFIG12_MAP2, writesRemaining);
       writesRemaining = writeTable(dwellTable, EEPROM_CONFIG12_MAP3, writesRemaining);
+      if (writesRemaining==0U) break;
+      {
+        const uint16_t crc=predictionCrc();
+        const byte *data=reinterpret_cast<const byte*>(&mapPrediction);
+        if(predictionMarkerValid() && predictionStoredCrc()==crc) break;
+        if(update(externalApi,PRED_MAP_MARK,0U)) --writesRemaining;
+        if(!writesRemaining) break;
+        writesRemaining=write_range(data,data+80U,PRED_MAP_FIRST,writesRemaining);
+        if(!writesRemaining) break;
+        writesRemaining=write_range(data+80U,data+84U,PRED_MAP_SECOND,writesRemaining);
+        if(!writesRemaining) break;
+        const byte crcBytes[2]={(byte)crc,(byte)(crc>>8U)};
+        writesRemaining=write_range(crcBytes,crcBytes+2U,PRED_MAP_CRC,writesRemaining);
+        if(!writesRemaining) break;
+        if(update(externalApi,PRED_MAP_MARK+1U,0xB6U)) --writesRemaining;
+        if(!writesRemaining) break;
+        if(update(externalApi,PRED_MAP_MARK,0x32U)) --writesRemaining;
+      }
       break;
       
     case progOutsPage:
@@ -440,6 +512,30 @@ void savePage(uint8_t pageNum)
       -----------------------------------------------------*/
       writesRemaining = write_range((byte *)&configPage15, (byte *)&configPage15+sizeof(configPage15), EEPROM_CONFIG15_START, writesRemaining);
       break;
+
+    case flexAfrMapPage: {
+      const byte *data = reinterpret_cast<const byte*>(&flexAfrPage);
+      const uint16_t crc = echoPageCrc();
+      // With a valid matching checksum, do not invalidate/rewrite the marker.
+      if (echoMarkerValid() && echoPageStoredCrc()==crc) break;
+      // Commit marker last. Each call respects the existing EEPROM write budget.
+      if (writesRemaining==0U) break;
+      if (update(externalApi,ECHO_PAGE_MARKER,0U)) --writesRemaining;
+      if (writesRemaining==0U) break;
+      writesRemaining = write_range(data, data+ECHO_PAGE_FIRST_LEN,ECHO_PAGE_FIRST,writesRemaining);
+      if (writesRemaining==0U) break;
+      writesRemaining = write_range(data+ECHO_PAGE_FIRST_LEN,data+ECHO_PAGE_CHARGE_END,ECHO_PAGE_SECOND,writesRemaining);
+      if (writesRemaining==0U) break;
+      writesRemaining = write_range(data+ECHO_PAGE_CHARGE_END,data+sizeof(flexAfrPage),ECHO_PAGE_FILM,writesRemaining);
+      if (writesRemaining==0U) break;
+      const byte crcBytes[2] = {(byte)crc,(byte)(crc>>8U)};
+      writesRemaining = write_range(crcBytes,crcBytes+2U,ECHO_PAGE_CRC,writesRemaining);
+      if (writesRemaining==0U) break;
+      if (update(externalApi,ECHO_PAGE_MARKER+1U,ECHO_MARKER_1)) --writesRemaining;
+      if (writesRemaining==0U) break;
+      if (update(externalApi,ECHO_PAGE_MARKER,ECHO_MARKER_0)) --writesRemaining;
+      break;
+    }
 
     default:
       break;
@@ -504,7 +600,6 @@ void loadAllPages(void)
   // Boost and vvt tables load
   (void)loadTable(boostTable, EEPROM_CONFIG7_MAP1);
   (void)loadTable(vvtTable,  EEPROM_CONFIG7_MAP2);
-  (void)loadTable(stagingTable, EEPROM_CONFIG7_MAP3);
 
   //*********************************************************************************************************************************************************************************
   // Fuel trim tables load
@@ -540,16 +635,25 @@ void loadAllPages(void)
 
   //CONFIG PAGE (10)
   (void)load_range(EEPROM_CONFIG10_START, (byte *)&configPage10, (byte *)&configPage10+sizeof(configPage10));
+  configPage10.stagingEnabled = 0;
+  configPage10.wmiEnabled = 0;
+  configPage10.wmiAdvEnabled = 0;
+  configPage10.vvt2Enabled = 0;
 
   //*********************************************************************************************************************************************************************************
   //Fuel table 2 (See storage.h for data layout)
   (void)loadTable(fuelTable2, EEPROM_CONFIG11_MAP);
 
   //*********************************************************************************************************************************************************************************
-  // WMI, VVT2 and Dwell table load
-  (void)loadTable(wmiTable, EEPROM_CONFIG12_MAP);
-  (void)loadTable(vvt2Table, EEPROM_CONFIG12_MAP2);
+  // Dwell table load; old WMI and VVT2 regions left intact
   (void)loadTable(dwellTable, EEPROM_CONFIG12_MAP3);
+  initialiseMapPrediction();
+  if(predictionMarkerValid()) {
+    byte *p=reinterpret_cast<byte*>(&mapPrediction);
+    (void)load_range(PRED_MAP_FIRST,p,p+80U);
+    (void)load_range(PRED_MAP_SECOND,p+80U,p+84U);
+    if(predictionStoredCrc()!=predictionCrc()) initialiseMapPrediction();
+  }
 
   //*********************************************************************************************************************************************************************************
   //CONFIG PAGE (13)
@@ -564,6 +668,20 @@ void loadAllPages(void)
   //CONFIG PAGE (15) + boost duty lookup table (LUT)
   (void)loadTable(boostTableLookupDuty, EEPROM_CONFIG15_MAP);
   (void)load_range(EEPROM_CONFIG15_START, (byte *)&configPage15, (byte *)&configPage15+sizeof(configPage15));  
+  byte *data = reinterpret_cast<byte*>(&flexAfrPage);
+  bool valid = echoMarkerValid();
+  if (valid) {
+    (void)load_range(ECHO_PAGE_FIRST,data,data+ECHO_PAGE_FIRST_LEN);
+    (void)load_range(ECHO_PAGE_SECOND,data+ECHO_PAGE_FIRST_LEN,data+ECHO_PAGE_CHARGE_END);
+    (void)load_range(ECHO_PAGE_FILM,data+ECHO_PAGE_CHARGE_END,data+sizeof(flexAfrPage));
+    valid = (echoPageStoredCrc()==echoPageCrc() && flexAfrPage.magic==FLEX_AFR_MAGIC);
+  }
+  if (!valid) {
+    decodeFlexAfrStorage();
+    initialiseChargeBias();
+  }
+  initialiseFlexAfrPage();
+  invalidateFlexTargetCache();
 
   //*********************************************************************************************************************************************************************************
 }

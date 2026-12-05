@@ -9,12 +9,9 @@ struct table3d16RpmLoad fuelTable2; ///< 16x16 fuel map
 struct table3d16RpmLoad ignitionTable; ///< 16x16 ignition map
 struct table3d16RpmLoad ignitionTable2; ///< 16x16 ignition map
 struct table3d16RpmLoad afrTable; ///< 16x16 afr target map
-struct table3d8RpmLoad stagingTable; ///< 8x8 fuel staging table
 struct table3d8RpmLoad boostTable; ///< 8x8 boost map
 struct table3d8RpmLoad boostTableLookupDuty; ///< 8x8 boost map lookup table
 struct table3d8RpmLoad vvtTable; ///< 8x8 vvt map
-struct table3d8RpmLoad vvt2Table; ///< 8x8 vvt2 map
-struct table3d8RpmLoad wmiTable; ///< 8x8 wmi map
 struct table3d6RpmLoad trimTables[INJ_CHANNELS];
 struct table3d4RpmLoad dwellTable; ///< 4x4 Dwell map
 
@@ -32,6 +29,7 @@ volatile uint32_t runSecsX10;
 volatile uint32_t seclx10;
 
 pinNumbers_t pinNumbers;
+uint8_t rotationalIdleInputPin = NOT_A_PIN;
 
 struct statuses currentStatus; /**< The master global "live" status struct. Contains all values that are updated frequently and used across modules */
 struct config2 configPage2;
@@ -57,8 +55,6 @@ bool pinIsOutput(byte pin)
   if ((pin == pinNumbers.pinFuelPump)
   || ((pin == pinNumbers.pinFan) && ((configPage2.fanEnable == 1) || (configPage2.fanEnable == 2)))
   || ((pin == pinNumbers.pinVVT_1) && (configPage6.vvtEnabled > 0))
-  || ((pin == pinNumbers.pinVVT_2) && (configPage10.wmiEnabled > 0))
-  || ((pin == pinNumbers.pinVVT_2) && (configPage10.vvt2Enabled > 0))
   || ((pin == pinNumbers.pinBoost) && (configPage6.boostEnabled == 1))
   || ((pin == pinNumbers.pinIdle1) && isIdlePWM)
   || ((pin == pinNumbers.pinIdle2) && isIdlePWM && (configPage6.iacChannels == 1))

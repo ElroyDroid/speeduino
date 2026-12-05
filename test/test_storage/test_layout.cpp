@@ -20,9 +20,6 @@ static void test_getEntityStartAddress_invalid_entity(void) {
     TEST_ASSERT_EQUAL(0, getEntityStartAddress(iter));
 }
 
-static bool inline isInRangeExclusive(uint16_t rangeStart, uint16_t rangeEnd, uint16_t testValue) {
-    return (testValue>=rangeStart) && (testValue<rangeEnd);
-}
 
 struct block {
     uint16_t start;
@@ -34,8 +31,7 @@ static void assert_nocalibration_overlap(const block &newBlock, uint8_t idxCurrB
     uint16_t end = start + sizeof(uint32_t);
     char msg[64];
     snprintf(msg, _countof(msg)-1, "EEPROM storage: entity %" PRIu16 " overlaps calibration CRC %" PRIu16, idxCurrBlock, (uint16_t)table);
-    TEST_ASSERT_FALSE_MESSAGE(isInRangeExclusive(start, end, newBlock.start), msg);
-    TEST_ASSERT_FALSE_MESSAGE(isInRangeExclusive(start, end, newBlock.start+newBlock.length), msg);
+    TEST_ASSERT_FALSE_MESSAGE(newBlock.start < end && start < newBlock.start+newBlock.length, msg);
 }
 
 static void assert_nocalibration_overlap(const block &newBlock, uint8_t idxCurrBlock) {
@@ -45,8 +41,7 @@ static void assert_nocalibration_overlap(const block &newBlock, uint8_t idxCurrB
 }
 
 static bool inline overlaps(const block &a, const block &b) {
-    return  isInRangeExclusive(a.start, a.start+a.length-1, b.start);
-            isInRangeExclusive(a.start, a.start+a.length, b.start+b.length);
+    return a.start < b.start+b.length && b.start < a.start+a.length;
 }
 
 static uint8_t find_overlap(const block blocks[], uint8_t idxCurrBlock, const block &newBlock) {
@@ -60,7 +55,7 @@ static uint8_t find_overlap(const block blocks[], uint8_t idxCurrBlock, const bl
 static uint8_t test_no_overlap_page(uint8_t pageNum, block blocks[], size_t length, uint8_t idxCurrBlock) {
   page_iterator_t iter = page_begin(pageNum);
   while (iter.entity.type!=EntityType::End) {
-    if (iter.entity.type!=EntityType::NoEntity) {
+    if (iter.entity.type!=EntityType::NoEntity && !(pageNum==wmiMapPage && iter.location.index==0U)) {
         TEST_ASSERT_LESS_THAN(length, idxCurrBlock);
 
         block newBlock = { getEntityStartAddress(iter), iter.entity.size };
@@ -85,11 +80,19 @@ static uint8_t test_no_overlap_page(uint8_t pageNum, block blocks[], size_t leng
 }
 
 static void test_no_entity_overlap(void) {
-    block blocks[28];
+    block blocks[32];
     uint8_t idxCurrBlock = 0U;
 
     for (uint8_t i = MIN_PAGE_NUM; i < MAX_PAGE_NUM; i++) {
-        idxCurrBlock = test_no_overlap_page(i, blocks, _countof(blocks), idxCurrBlock);
+        if (i != flexAfrMapPage) idxCurrBlock = test_no_overlap_page(i, blocks, _countof(blocks), idxCurrBlock);
+    }
+    // Page 16 is split and retains the legacy packed copy for rollback.
+    const block extra[] = {{2998U,201U},{3457U,201U},{3658U,12U},{3686U,117U},{2387U,80U},{2469U,8U}};
+    for (const auto &b : extra) {
+        TEST_ASSERT_TRUE(b.start+b.length <= MAX_PAGE_ADDRESS+1U);
+        assert_nocalibration_overlap(b, idxCurrBlock);
+        TEST_ASSERT_EQUAL(idxCurrBlock,find_overlap(blocks,idxCurrBlock,b));
+        blocks[idxCurrBlock++] = b;
     }
 }
 
@@ -128,7 +131,7 @@ static const char * getEntityName(const page_iterator_t &it) {
     { entity_page_location_t(afrSetPage, 0), "configPage6" },
     { entity_page_location_t(boostvvtPage, 0), "boostTable" },
     { entity_page_location_t(boostvvtPage, 1), "vvtTable" },
-    { entity_page_location_t(boostvvtPage, 2), "stagingTable" },
+    { entity_page_location_t(boostvvtPage, 2), "Reserved staging" },
     { entity_page_location_t(seqFuelPage, 0), "trimTables[0]" },
     { entity_page_location_t(seqFuelPage, 1), "trimTables[1]" },
     { entity_page_location_t(seqFuelPage, 2), "trimTables[2]" },
@@ -140,8 +143,8 @@ static const char * getEntityName(const page_iterator_t &it) {
     { entity_page_location_t(canbusPage, 0), "configPage9" },
     { entity_page_location_t(warmupPage, 0), "configPage10" },
     { entity_page_location_t(fuelMap2Page, 0), "fuelTable2" },
-    { entity_page_location_t(wmiMapPage, 0), "wmiTable" },
-    { entity_page_location_t(wmiMapPage, 1), "vvt2Table" },
+    { entity_page_location_t(wmiMapPage, 0), "MAP prediction (split storage)" },
+    { entity_page_location_t(wmiMapPage, 1), "Reserved" },
     { entity_page_location_t(wmiMapPage, 2), "dwellTable" },
     { entity_page_location_t(progOutsPage, 0), "configPage13" },
     { entity_page_location_t(ignMap2Page, 0), "ignitionTable2" },
@@ -165,7 +168,7 @@ static const char * getEntityName(const page_iterator_t &it) {
 
 static void print_entity(const page_iterator_t &iter)
 {
-    if (EntityType::NoEntity!=iter.entity.type)
+    if (EntityType::NoEntity!=iter.entity.type && !(iter.location.page==wmiMapPage && iter.location.index==0U))
     {
         char msg[128];
         snprintf(msg, _countof(msg)-1, "%" PRIu8 ", %" PRIu8 ", %s, %s, %" PRIu16 ", %" PRIu16, iter.location.page, iter.location.index, getEntityName(iter), getEntityTypeName(iter), getEntityStartAddress(iter), iter.entity.size);
@@ -213,9 +216,15 @@ static void print_eeprom_layout(void) {
     UnityPrint("-, -, Version, Other, 0, 1"); UNITY_PRINT_EOL();
     UnityPrint("-, -, Baro, Other, 3806, 1"); UNITY_PRINT_EOL();
     for (uint8_t page = MIN_PAGE_NUM; page < MAX_PAGE_NUM; page++) {
-        print_page_layout(page);
+        if (page != flexAfrMapPage) print_page_layout(page);
     }
 
+    UnityPrint("12, 0, MAP prediction segment 1, Raw, 2387, 80"); UNITY_PRINT_EOL();
+    UnityPrint("12, 0, MAP prediction segment 2 + CRC, Raw, 2469, 8"); UNITY_PRINT_EOL();
+    UnityPrint("16, 0, Echo page segment 1, Raw, 2998, 201"); UNITY_PRINT_EOL();
+    UnityPrint("16, 1, Echo page segment 2 with CRC and marker, Raw, 3686, 117"); UNITY_PRINT_EOL();
+    UnityPrint("16, 2, Echo fuel film segment, Raw, 3658, 12"); UNITY_PRINT_EOL();
+    UnityPrint("16, -, v30.9 rollback copy, Raw, 3457, 201"); UNITY_PRINT_EOL();
     print_calib_table(SensorCalibrationTable::IntakeAirTempSensor);
     print_calib_table(SensorCalibrationTable::CoolantSensor);
     print_calib_table(SensorCalibrationTable::O2Sensor);

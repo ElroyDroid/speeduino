@@ -25,6 +25,10 @@ Timers are typically low resolution (Compared to Schedulers), with maximum frequ
 #include "src/controllers/fan/fanController.h"
 #include "src/controllers/tacho/tachoController.h"
 
+// v28 flex-content plausibility state.
+static uint32_t flexContentLastHighLoadMs = 0UL;
+static bool flexContentHasHeld = false;
+
 volatile uint16_t lastRPM_100ms; //Need to record this for rpmDOT calculation
 volatile byte loop5ms;
 volatile byte loop20ms;
@@ -116,7 +120,15 @@ void oneMSInterval(void)
     if ( currentStatus.rotationStatus==EngineRotationStatus::Running ) { runSecsX10++; }
     else { runSecsX10 = 0; }
 
-    if ( (currentStatus.injPrimed == false) && (seclx10 >= configPage2.primingDelay) && (currentStatus.RPM == 0) && (currentStatus.initialisationComplete == true) ) 
+    // Optional on-crank mode re-arms only after 2 seconds continuously stopped.
+    // Unlike legacy key-on priming, this supports subsequent starts on USB power.
+    static uint8_t syncPrimeStoppedTicks = 0U;
+    if (configPage15.primeOnSync && (currentStatus.RPM == 0U)) {
+      if (syncPrimeStoppedTicks < 20U) { ++syncPrimeStoppedTicks; }
+      if (syncPrimeStoppedTicks >= 20U) { currentStatus.injPrimed = false; }
+    } else { syncPrimeStoppedTicks = 0U; }
+
+    if ( !configPage15.primeOnSync && (currentStatus.injPrimed == false) && (seclx10 >= configPage2.primingDelay) && (currentStatus.RPM == 0) && (currentStatus.initialisationComplete == true) ) 
     { 
       beginInjectorPriming(currentStatus, configPage4); 
       currentStatus.injPrimed = true; 
@@ -163,50 +175,135 @@ void oneMSInterval(void)
     {
        fanControl();            // Function to turn the cooling fan on/off
     }
+
+    //Check whether fuel pump priming is complete
+    stopPumpPriming(currentStatus, configPage2);
     
     //**************************************************************************************************************************************************
     //Set the flex reading (if enabled). The flexCounter is updated with every pulse from the sensor. If cleared once per second, we get a frequency reading
     if(configPage2.flexEnabled == true)
     {
-      byte tempEthPct = 0; 
-      if(flexCounter < configPage2.flexFreqLow)
-      {
-        tempEthPct = 0U; //Standard GM Continental sensor reads from 50Hz (0 ethanol) to 150Hz (Pure ethanol). Subtracting 50 from the frequency therefore gives the ethanol percentage.
-        flexCounter = 0U;
-      }
-      else if (flexCounter > (configPage2.flexFreqHigh + 1) ) //1 pulse buffer
-      {
+      const uint8_t measuredFreq = flexCounter;
+      flexCounter = 0U;
 
-        if(flexCounter < (configPage2.flexFreqHigh + 20)) //20Hz above the max freq is considered an error condition. Everything below that should be treated as max value
+      byte tempEthPct = 0U;
+      bool flexSampleValid = true;
+
+      if (configPage15.flexContentHoldEnabled != 0U)
+      {
+        // A genuine fuel-content change is slow. A large frequency dropout or
+        // diagnostic over-frequency is treated as implausible and the last
+        // accepted ethanol value is retained.
+        const uint8_t lowTolerance = 5U;
+        const uint8_t minPlausibleFreq = (configPage2.flexFreqLow > lowTolerance)
+                                       ? (configPage2.flexFreqLow - lowTolerance)
+                                       : 0U;
+
+        if (measuredFreq < minPlausibleFreq)
         {
-          tempEthPct = 100U;
-          flexCounter = 0U;
+          flexSampleValid = false;
+        }
+        else if (measuredFreq < configPage2.flexFreqLow)
+        {
+          tempEthPct = 0U;
+        }
+        else if (measuredFreq > (configPage2.flexFreqHigh + 1U))
+        {
+          if (measuredFreq < (configPage2.flexFreqHigh + 20U))
+          {
+            tempEthPct = 100U;
+          }
+          else
+          {
+            flexSampleValid = false;
+          }
         }
         else
         {
-          //This indicates an error condition. Spec of the sensor is that errors are above 170Hz)
-          tempEthPct = 0U;
-          flexCounter = 0U;
+          tempEthPct = measuredFreq - configPage2.flexFreqLow;
         }
       }
       else
       {
-        tempEthPct = flexCounter - configPage2.flexFreqLow; //Standard GM Continental sensor reads from 50Hz (0 ethanol) to 150Hz (Pure ethanol). Subtracting 50 from the frequency therefore gives the ethanol percentage.
-        flexCounter = 0;
+        // Original Speeduino behaviour when the v28 plausibility feature is off.
+        if(measuredFreq < configPage2.flexFreqLow)
+        {
+          tempEthPct = 0U;
+        }
+        else if (measuredFreq > (configPage2.flexFreqHigh + 1U))
+        {
+          if(measuredFreq < (configPage2.flexFreqHigh + 20U)) { tempEthPct = 100U; }
+          else { tempEthPct = 0U; }
+        }
+        else
+        {
+          tempEthPct = measuredFreq - configPage2.flexFreqLow;
+        }
       }
 
-      //Off by 1 error check
       if (tempEthPct == 1U) { tempEthPct = 0U; }
       if (tempEthPct > 100U) { tempEthPct = 100U; }
 
-      currentStatus.ethanolPct = (uint8_t)LOW_PASS_FILTER((uint16_t)tempEthPct, configPage4.FILTER_FLEX, (uint16_t)currentStatus.ethanolPct);
+      bool flexContentHoldActive = false;
+      if (configPage15.flexContentHoldEnabled != 0U)
+      {
+        const uint16_t holdRPM = (uint16_t)configPage15.flexContentHoldRPMdiv100 * 100U;
+        const bool highLoad = (currentStatus.TPS >= configPage15.flexContentHoldTPS)
+                           || (currentStatus.RPM >= holdRPM);
 
-      //Continental flex sensor fuel temperature can be read with following formula: (Temperature = (41.25 * pulse width(ms)) - 81.25). 1000μs = -40C and 5000μs = 125C
+        if (highLoad)
+        {
+          flexContentLastHighLoadMs = millis();
+          flexContentHasHeld = true;
+          flexContentHoldActive = true;
+        }
+        else if (flexContentHasHeld)
+        {
+          const uint32_t resumeDelayMs = (uint32_t)configPage15.flexContentResume10ms * 10UL;
+          if ((millis() - flexContentLastHighLoadMs) < resumeDelayMs)
+          {
+            flexContentHoldActive = true;
+          }
+        }
+      }
+
+      if (flexSampleValid && !flexContentHoldActive)
+      {
+        uint8_t filteredEthPct = (uint8_t)LOW_PASS_FILTER((uint16_t)tempEthPct,
+                                                          configPage4.FILTER_FLEX,
+                                                          (uint16_t)currentStatus.ethanolPct);
+
+        // This block executes once per second, so the configured limit is
+        // directly percentage-points of ethanol per second.
+        const uint8_t maxDelta = configPage15.flexContentMaxDelta;
+        if (maxDelta > 0U)
+        {
+          const uint8_t currentEth = currentStatus.ethanolPct;
+          if (filteredEthPct > currentEth)
+          {
+            const uint16_t upper = (uint16_t)currentEth + maxDelta;
+            if ((uint16_t)filteredEthPct > upper)
+            {
+              filteredEthPct = (upper > 100U) ? 100U : (uint8_t)upper;
+            }
+          }
+          else
+          {
+            const uint8_t lower = (currentEth > maxDelta) ? (currentEth - maxDelta) : 0U;
+            if (filteredEthPct < lower) { filteredEthPct = lower; }
+          }
+        }
+
+        currentStatus.ethanolPct = filteredEthPct;
+      }
+
+      // Fuel-temperature reading remains live even while ethanol content is held.
       flexPulseWidth = constrain(flexPulseWidth, 1000UL, 5000UL);
-      int32_t tempX100 = (int32_t)rshift<10>((uint32_t)(4224UL * flexPulseWidth)) - 8125L; //Split up for MISRA compliance
-      currentStatus.fuelTemp = div100((int16_t)tempX100);     
+      int32_t tempX100 = (int32_t)rshift<10>((uint32_t)(4224UL * flexPulseWidth)) - 8125L;
+      currentStatus.fuelTemp = div100((int16_t)tempX100);
     }
-  }
+  } // end 1Hz loop
+
 
 #if defined(CORE_AVR) //AVR chips use the ISR for this
     //Reset Timer2 to trigger in another ~1ms
